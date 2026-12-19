@@ -1,0 +1,103 @@
+// Prevents additional console window on Windows in release builds.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+use serde::Deserialize;
+use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
+use tauri_plugin_opener::OpenerExt;
+
+const DEFAULT_VERSION_ENDPOINT: &str =
+    "https://ais-pre-oprrx74uzfqjaulmg3nhvp-670999598247.europe-west3.run.app/api/app/version";
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RemoteVersionPayload {
+    version: String,
+    download_url: Option<String>,
+    release_notes: Option<String>,
+}
+
+fn parse_semver(raw: &str) -> (u64, u64, u64) {
+    let cleaned = raw.trim().trim_start_matches('v').trim_start_matches('V');
+    let mut parts = cleaned.split(['.', '-', '+']);
+    let major = parts.next().and_then(|p| p.parse::<u64>().ok()).unwrap_or(0);
+    let minor = parts.next().and_then(|p| p.parse::<u64>().ok()).unwrap_or(0);
+    let patch = parts.next().and_then(|p| p.parse::<u64>().ok()).unwrap_or(0);
+    (major, minor, patch)
+}
+
+fn is_newer_version(remote: &str, current: &str) -> bool {
+    parse_semver(remote) > parse_semver(current)
+}
+
+async fn check_for_desktop_update(app: tauri::AppHandle) {
+    let current_version = app.package_info().version.to_string();
+    let endpoint = option_env!("APP_UPDATE_URL").unwrap_or(DEFAULT_VERSION_ENDPOINT);
+
+    let client = match reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(8))
+        .user_agent(format!("UniversalMusic/{current_version}"))
+        .build()
+    {
+        Ok(c) => c,
+        Err(_) => return,
+    };
+
+    let resp = match client.get(endpoint).send().await {
+        Ok(r) if r.status().is_success() => r,
+        _ => return,
+    };
+
+    let payload = match resp.json::<RemoteVersionPayload>().await {
+        Ok(p) => p,
+        Err(_) => return,
+    };
+
+    if !is_newer_version(&payload.version, &current_version) {
+        return;
+    }
+
+    let Some(download_url) = payload.download_url.filter(|u| u.starts_with("https://")) else {
+        return;
+    };
+
+    let notes = payload
+        .release_notes
+        .filter(|n| !n.trim().is_empty())
+        .map(|n| format!("\n\nHinweise: {n}"))
+        .unwrap_or_default();
+
+    let message = format!(
+        "Eine neue Version von Universal Music (v{}) ist verfügbar (installiert: v{}).{notes}\n\nMöchtest du das neue Setup jetzt herunterladen und installieren?",
+        payload.version, current_version
+    );
+
+    let app_for_open = app.clone();
+    app.dialog()
+        .message(message)
+        .title("Universal Music – Update verfügbar")
+        .kind(MessageDialogKind::Info)
+        .buttons(MessageDialogButtons::OkCancelCustom(
+            "Update herunterladen".to_string(),
+            "Später".to_string(),
+        ))
+        .show(move |accepted| {
+            if accepted {
+                let _ = app_for_open.opener().open_url(&download_url, None::<&str>);
+            }
+        });
+}
+
+fn main() {
+    tauri::Builder::default()
+        .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_dialog::init())
+        .setup(|app| {
+            let handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                check_for_desktop_update(handle).await;
+            });
+            Ok(())
+        })
+        .run(tauri::generate_context!())
+        .expect("error while running Universal Music desktop application");
+}

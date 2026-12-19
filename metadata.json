@@ -1,0 +1,6 @@
+{
+  "name": "Universal Music",
+  "description": "Plattformübergreifende Musik-Desktop-App mit zentraler Suche über Spotify, Apple Music, SoundCloud und YouTube Music sowie anpassbarem Hintergrunddesign.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

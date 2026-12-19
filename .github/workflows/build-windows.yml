@@ -1,0 +1,101 @@
+name: Build Windows Setup (.exe)
+
+on:
+  push:
+    branches:
+      - main
+      - master
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: './src-tauri -> target'
+
+      - name: Determine release version & sync Tauri config
+        id: meta
+        shell: pwsh
+        run: |
+          $pkg = Get-Content -Raw "package.json" | ConvertFrom-Json
+          $version = "$($pkg.version)".Trim()
+          if ($env:GITHUB_REF_TYPE -eq "tag" -and $env:GITHUB_REF_NAME -match '^v?(\d+\.\d+\.\d+)$') {
+            $version = $Matches[1]
+          }
+          if (-not $version) { $version = "1.0.0" }
+          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
+          # Keep tauri.conf.json & Cargo.toml in sync with package.json / tag version
+          $tauriConfPath = "src-tauri/tauri.conf.json"
+          $tauriConf = Get-Content -Raw $tauriConfPath | ConvertFrom-Json
+          $tauriConf.version = $version
+          $tauriConf | ConvertTo-Json -Depth 12 | Set-Content -Path $tauriConfPath -Encoding UTF8
+
+          $cargoPath = "src-tauri/Cargo.toml"
+          $cargoContent = Get-Content -Raw $cargoPath
+          $cargoContent = $cargoContent -replace '(?m)^version\s*=\s*"[^"]+"', "version = `"$version`""
+          Set-Content -Path $cargoPath -Value $cargoContent -Encoding UTF8
+
+      - name: Install dependencies & Tauri CLI
+        shell: pwsh
+        run: |
+          npm install --no-audit --no-fund --legacy-peer-deps
+          npm install --no-save --no-audit --no-fund --legacy-peer-deps @tauri-apps/cli@^2
+
+      - name: Build Windows Setup.exe
+        shell: pwsh
+        run: |
+          npx tauri build --bundles nsis
+
+      - name: Prepare Universal-Music-Setup.exe
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path "dist-installer" | Out-Null
+          $setup = Get-ChildItem -Path "src-tauri/target/release/bundle/nsis" -Filter "*-setup.exe" | Select-Object -First 1
+          if (-not $setup) {
+            throw "No setup.exe found in src-tauri/target/release/bundle/nsis"
+          }
+          Copy-Item -Path $setup.FullName -Destination "dist-installer/Universal-Music-Setup.exe" -Force
+          Write-Host "Ready: dist-installer/Universal-Music-Setup.exe ($($setup.Length) bytes)"
+
+      - name: Upload Setup.exe as workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Universal-Music-Setup
+          path: dist-installer/Universal-Music-Setup.exe
+          if-no-files-found: error
+
+      - name: Publish Universal-Music-Setup.exe to Latest GitHub Release
+        uses: softprops/action-gh-release@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          tag_name: v${{ steps.meta.outputs.version }}
+          name: Universal Music v${{ steps.meta.outputs.version }}
+          make_latest: 'true'
+          body: |
+            ### Direct Download (Windows 10 / 11)
+            Klicke einfach unten auf **`Universal-Music-Setup.exe`**, um **Universal Music** zu installieren.
+
+            - Keine Zusatzprogramme nötig (WebView2-Bootstrapper ist integriert)
+            - Erkennt neue Versionen automatisch beim Programmstart
+          files: dist-installer/Universal-Music-Setup.exe

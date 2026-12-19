@@ -1,0 +1,189 @@
+export type MusicPlatformId =
+  | 'apple-music'
+  | 'spotify'
+  | 'soundcloud'
+  | 'youtube-music'
+  | 'deezer'
+  | 'tidal';
+export type SearchType = 'all' | 'song' | 'album' | 'artist';
+export type NavPage =
+  | 'home'
+  | 'search'
+  | 'library'
+  | 'appearance'
+  | 'settings';
+
+export type HomeLayoutMode = 'editorial' | 'grid' | 'compact' | 'showcase';
+
+export type Language = 'de' | 'en';
+export type ThemeMode = 'dark' | 'light';
+export type BgSizeMode = 'cover' | 'contain' | 'auto';
+export type BgPositionMode =
+  | 'center'
+  | 'top'
+  | 'bottom'
+  | 'left'
+  | 'right'
+  | 'top left'
+  | 'top right'
+  | 'bottom left'
+  | 'bottom right';
+
+export type ConnectionState = 'connected' | 'disconnected' | 'auth_required' | 'error';
+
+export interface PlatformAccountInfo {
+  status: ConnectionState;
+  mode?: string;
+  displayName: string | null;
+  avatarUrl?: string | null;
+  profileUrl?: string | null;
+  configured: boolean;
+  oauthConfigured?: boolean;
+  detail: string;
+  developerInfo?: {
+    envVars: string[];
+    developerUrl: string;
+  } | null;
+}
+
+export interface AccountsStatusResponse {
+  redirectUri: string | null;
+  adminUnlocked?: boolean;
+  platforms: Partial<Record<MusicPlatformId, PlatformAccountInfo>>;
+}
+
+export interface TrackItem {
+  id: string;
+  platform: MusicPlatformId;
+  title: string;
+  artist: string;
+  album: string;
+  coverUrl: string | null;
+  releaseDate: string | null;
+  durationMs: number | null;
+  externalUrl: string;
+  previewUrl: string | null;
+  type: 'song' | 'album' | 'artist';
+  explicit?: boolean;
+}
+
+export interface GroupedTrack {
+  groupKey: string;
+  title: string;
+  artist: string;
+  album: string;
+  coverUrl: string | null;
+  releaseDate: string | null;
+  durationMs: number | null;
+  primaryPlatform: MusicPlatformId;
+  playablePreviewUrl: string | null;
+  playablePlatform: MusicPlatformId | null;
+  platforms: TrackItem[];
+}
+
+export interface PlatformOutcome {
+  platform: MusicPlatformId;
+  status: 'ok' | 'unconfigured' | 'auth_required' | 'error';
+  message?: string;
+  count: number;
+  fallbackSearchUrl: string;
+}
+
+export interface SearchResponse {
+  query: string;
+  type: SearchType;
+  outcomes: PlatformOutcome[];
+  items: TrackItem[];
+  grouped: GroupedTrack[];
+}
+
+export interface Playlist {
+  id: string;
+  name: string;
+  createdAt: string;
+  tracks: TrackItem[];
+}
+
+export interface AppearanceSettings {
+  themeId: string;
+  themeMode: ThemeMode;
+  accentColor: string;
+  panelOpacity: number; // 0.15 - 0.96
+  glassEnabled: boolean;
+  borderRadius: number; // 0 - 24
+  wallpaperSource: 'none' | 'preset' | 'custom';
+  wallpaperPresetId: string | null;
+  wallpaperSize: BgSizeMode;
+  wallpaperPosition: BgPositionMode;
+  wallpaperOffsetX: number; // 0 - 100 %
+  wallpaperOffsetY: number; // 0 - 100 %
+  wallpaperZoom: number; // 50 - 250 %
+  wallpaperBlur: number; // 0 - 32 px
+  wallpaperBrightness: number; // 20 - 150 %
+  wallpaperCustomName: string | null;
+  homeLayout: HomeLayoutMode;
+  homeColumns: 3 | 4 | 5 | 6;
+  homeShowRecentlyPlayed: boolean;
+  homeShowRecentSearches: boolean;
+  homeShowPopular: boolean;
+  homeShowNewReleases: boolean;
+  homeShowFavorites: boolean;
+}
+
+export type RepeatMode = 'off' | 'all' | 'one';
+
+export interface AudioSettings {
+  volume: number; // 0 - 1
+  muted: boolean;
+  autoPlayNext: boolean;
+  country: string;
+  boostPlus: boolean;
+  showYoutubeVideo?: boolean;
+  shuffle?: boolean;
+  repeatMode?: RepeatMode;
+  autoQueueRecommendations?: boolean;
+}
+
+export interface SavedSearchEntry {
+  id: string;
+  query: string;
+  type: SearchType;
+  savedAt: string;
+  resultCount: number;
+}
+
+export interface PlayedTrackEntry {
+  track: TrackItem;
+  playedAt: string;
+}
+
+export interface LyricWord {
+  text: string;
+  startMs: number;
+  endMs?: number | null;
+}
+
+export interface LyricLine {
+  text: string;
+  startMs: number | null;
+  endMs: number | null;
+  words?: LyricWord[];
+}
+
+export interface LyricsResponse {
+  found: boolean;
+  instrumental: boolean;
+  syncMode: 'word' | 'line' | 'plain' | 'none';
+  source: 'lrclib' | 'lyrics.ovh' | 'genius' | 'none';
+  title: string;
+  artist: string;
+  geniusUrl: string;
+  lines: LyricLine[];
+}
+
+export interface QueueRecommendationsResponse {
+  tracks: TrackItem[];
+  topArtists: string[];
+  relatedArtists: string[];
+  mode: 'personalized' | 'discovery';
+}

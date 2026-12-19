@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" fill="none">
+  <defs>
+    <linearGradient id="um-bg" x1="0" y1="0" x2="512" y2="512" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0d1118" />
+      <stop offset="100%" stop-color="#07090d" />
+    </linearGradient>
+    <linearGradient id="um-ring" x1="120" y1="120" x2="392" y2="392" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#2dd4bf" />
+      <stop offset="55%" stop-color="#38bdf8" />
+      <stop offset="100%" stop-color="#10b981" />
+    </linearGradient>
+  </defs>
+  <rect width="512" height="512" rx="112" fill="url(#um-bg)" />
+  <circle cx="256" cy="256" r="168" stroke="url(#um-ring)" stroke-width="26" />
+  <circle cx="256" cy="256" r="108" stroke="#ffffff" stroke-opacity="0.16" stroke-width="8" />
+  <circle cx="256" cy="256" r="46" fill="url(#um-ring)" />
+  <circle cx="256" cy="256" r="16" fill="#090b0f" />
+  <path d="M174 146C200 124 228 114 256 114" stroke="#ffffff" stroke-opacity="0.55" stroke-width="10" stroke-linecap="round" />
+</svg>
