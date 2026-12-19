@@ -135,7 +135,12 @@ export function usePWAInstall(): PWAInstallState {
   }, []);
 
   useEffect(() => {
-    if (typeof window === 'undefined' || !('serviceWorker' in navigator)) {
+    if (
+      typeof window === 'undefined' ||
+      !('serviceWorker' in navigator) ||
+      '__TAURI_INTERNALS__' in window ||
+      window.location.hostname === 'tauri.localhost'
+    ) {
       void fetchServerVersion();
       return;
     }

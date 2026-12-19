@@ -1,7 +1,10 @@
 import { Component, type ErrorInfo, type ReactNode } from 'react';
 import { createRoot } from 'react-dom/client';
 import App from './App.tsx';
+import { installTauriApiBridge } from './lib/tauriBridge';
 import './index.css';
+
+installTauriApiBridge();
 
 interface BoundaryState {
   error: Error | null;
