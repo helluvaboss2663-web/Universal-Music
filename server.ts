@@ -14,12 +14,17 @@ import {
   createOAuthState,
   createSessionClaimCode,
   deleteProviderToken,
+  fulfillOAuthPairError,
+  fulfillOAuthPairSuccess,
   generatePkcePair,
+  getExpectedOrigin,
   getOrCreateSessionId,
   getProviderToken,
   getRedirectUri,
   isAllowedRequestOrigin,
   mergeOrKeepSession,
+  pollOAuthPair,
+  registerOAuthPair,
   renderOAuthCallbackHtml,
   saveProviderToken,
   type OAuthProviderId,
@@ -54,7 +59,9 @@ app.use((req, res, next) => {
   if (
     origin === 'http://tauri.localhost' ||
     origin === 'https://tauri.localhost' ||
-    origin === 'tauri://localhost'
+    origin === 'tauri://localhost' ||
+    origin === 'https://universal-music.ai.studio' ||
+    origin === 'https://universal-music-112392693156.europe-west3.run.app'
   ) {
     res.setHeader('Access-Control-Allow-Origin', origin);
     res.setHeader('Access-Control-Allow-Credentials', 'true');
@@ -210,6 +217,7 @@ app.get('/api/accounts/status', async (req, res) => {
 
   res.json({
     redirectUri: showAdminDetails ? getRedirectUri('/auth/callback') : null,
+    oauthStartOrigin: getExpectedOrigin(),
     adminUnlocked: showAdminDetails,
     platforms: {
       'apple-music': {
@@ -341,6 +349,7 @@ app.get('/api/accounts/status', async (req, res) => {
 function buildOAuthStartUrl(
   rawProvider: OAuthProviderId,
   redirectUri: string,
+  meta?: { pairIdHash?: string; isDesktop?: boolean; openerOrigin?: string },
 ): { url: string; nonce: string } | { error: string } {
   if (rawProvider === 'spotify') {
     const clientId = process.env['SPOTIFY_CLIENT_ID'];
@@ -349,7 +358,7 @@ function buildOAuthStartUrl(
         error: 'SPOTIFY_CLIENT_ID und SPOTIFY_CLIENT_SECRET sind noch nicht in Settings > Secrets hinterlegt.',
       };
     }
-    const { state, nonce } = createOAuthState('spotify');
+    const { state, nonce } = createOAuthState('spotify', undefined, meta);
     const params = new URLSearchParams({
       response_type: 'code',
       client_id: clientId,
@@ -370,7 +379,7 @@ function buildOAuthStartUrl(
       };
     }
     const { codeVerifier, codeChallenge } = generatePkcePair();
-    const { state, nonce } = createOAuthState('soundcloud', codeVerifier);
+    const { state, nonce } = createOAuthState('soundcloud', codeVerifier, meta);
     const params = new URLSearchParams({
       response_type: 'code',
       client_id: clientId,
@@ -389,7 +398,7 @@ function buildOAuthStartUrl(
         error: 'YOUTUBE_CLIENT_ID und YOUTUBE_CLIENT_SECRET sind noch nicht in Settings > Secrets hinterlegt.',
       };
     }
-    const { state, nonce } = createOAuthState('youtube');
+    const { state, nonce } = createOAuthState('youtube', undefined, meta);
     const params = new URLSearchParams({
       response_type: 'code',
       client_id: clientId,
@@ -409,7 +418,7 @@ function buildOAuthStartUrl(
         error: 'DEEZER_APP_ID und DEEZER_APP_SECRET sind noch nicht in Settings > Secrets hinterlegt.',
       };
     }
-    const { state, nonce } = createOAuthState('deezer');
+    const { state, nonce } = createOAuthState('deezer', undefined, meta);
     const params = new URLSearchParams({
       app_id: appId,
       redirect_uri: redirectUri,
@@ -426,7 +435,7 @@ function buildOAuthStartUrl(
     };
   }
   const { codeVerifier, codeChallenge } = generatePkcePair();
-  const { state, nonce } = createOAuthState('tidal', codeVerifier);
+  const { state, nonce } = createOAuthState('tidal', codeVerifier, meta);
   const params = new URLSearchParams({
     response_type: 'code',
     client_id: clientId,
@@ -451,12 +460,28 @@ app.get('/api/auth/:provider/start', (req, res) => {
   }
 
   const redirectUri = getRedirectUri('/auth/callback');
-  const result = buildOAuthStartUrl(rawProvider, redirectUri);
+  const pairId = typeof req.query['pair'] === 'string' ? req.query['pair'] : undefined;
+  const pairIdHash = registerOAuthPair(pairId);
+  const isDesktop = req.query['desktop'] === '1';
+  const openerOrigin =
+    typeof req.query['opener'] === 'string' ? req.query['opener'] : undefined;
+
+  const result = buildOAuthStartUrl(rawProvider, redirectUri, {
+    pairIdHash,
+    isDesktop,
+    openerOrigin,
+  });
   if ('error' in result) {
+    fulfillOAuthPairError(pairIdHash, result.error);
     res
       .status(400)
       .type('html')
-      .send(renderOAuthCallbackHtml(false, rawProvider, result.error));
+      .send(
+        renderOAuthCallbackHtml(false, rawProvider, result.error, undefined, {
+          isDesktop,
+          openerOrigin,
+        }),
+      );
     return;
   }
 
@@ -500,16 +525,23 @@ app.get(['/auth/callback', '/auth/callback/'], async (req, res) => {
 
   const consumed = consumeOAuthState(state, stateNonce);
   if (error || !code || !consumed) {
+    fulfillOAuthPairError(consumed?.pairIdHash, error || 'Ungültiger OAuth-Status');
     res
       .status(400)
       .type('html')
       .send(
-        renderOAuthCallbackHtml(false, consumed?.provider, error || 'Ungültiger OAuth-Status'),
+        renderOAuthCallbackHtml(
+          false,
+          consumed?.provider,
+          error || 'Ungültiger OAuth-Status',
+          undefined,
+          { isDesktop: consumed?.isDesktop, openerOrigin: consumed?.openerOrigin },
+        ),
       );
     return;
   }
 
-  const { provider, codeVerifier } = consumed;
+  const { provider, codeVerifier, pairIdHash, isDesktop, openerOrigin } = consumed;
   const redirectUri = getRedirectUri('/auth/callback');
 
   try {
@@ -789,14 +821,26 @@ app.get(['/auth/callback', '/auth/callback/'], async (req, res) => {
       maxAge: 7 * 24 * 60 * 60 * 1000,
     });
     const claimCode = createSessionClaimCode(sessionId, provider);
-    res.type('html').send(renderOAuthCallbackHtml(true, provider, undefined, claimCode));
+    fulfillOAuthPairSuccess(pairIdHash, claimCode, provider);
+    res.type('html').send(
+      renderOAuthCallbackHtml(true, provider, undefined, claimCode, {
+        isDesktop,
+        openerOrigin,
+      }),
+    );
   } catch (err) {
     console.error(`OAuth callback error (${provider}):`, err);
+    fulfillOAuthPairError(pairIdHash, 'Token-Austausch fehlgeschlagen');
     // Avoid 502/503/504 (intercepted by AI Studio Nginx warmup page)
     res
       .status(500)
       .type('html')
-      .send(renderOAuthCallbackHtml(false, provider, 'Token-Austausch fehlgeschlagen'));
+      .send(
+        renderOAuthCallbackHtml(false, provider, 'Token-Austausch fehlgeschlagen', undefined, {
+          isDesktop,
+          openerOrigin,
+        }),
+      );
   }
 });
 
@@ -819,6 +863,40 @@ app.post('/api/auth/claim-session', (req, res) => {
     maxAge: 7 * 24 * 60 * 60 * 1000,
   });
   res.json({ ok: true, provider: claimed.provider });
+});
+
+// 3c. Poll & claim a paired OAuth flow (works seamlessly for Desktop system-browser login and cross-origin web popups)
+app.post('/api/auth/claim-pair', (req, res) => {
+  if (!isAllowedRequestOrigin(req.headers.origin, req.headers.host)) {
+    res.status(403).json({ error: 'Ungültiger Origin-Header' });
+    return;
+  }
+  const pairId = typeof req.body?.pairId === 'string' ? req.body.pairId : undefined;
+  const status = pollOAuthPair(pairId);
+  if (status.state === 'pending') {
+    res.json({ ready: false });
+    return;
+  }
+  if (status.state === 'missing') {
+    res.json({ ready: false, missing: true });
+    return;
+  }
+  if (status.state === 'error') {
+    res.json({ ready: true, ok: false, error: status.error });
+    return;
+  }
+  const claimed = consumeSessionClaimCode(status.claimCode);
+  if (!claimed) {
+    res.json({ ready: true, ok: false, error: 'Sitzungs-Code abgelaufen' });
+    return;
+  }
+  const existingSid = req.cookies?.[SESSION_COOKIE_NAME] as string | undefined;
+  const finalSid = mergeOrKeepSession(existingSid, claimed.sessionId);
+  res.cookie(SESSION_COOKIE_NAME, finalSid, {
+    ...SESSION_COOKIE_OPTIONS,
+    maxAge: 7 * 24 * 60 * 60 * 1000,
+  });
+  res.json({ ready: true, ok: true, provider: claimed.provider });
 });
 
 // 4. Logout / Disconnect provider (CSRF Origin checked)
@@ -1111,16 +1189,16 @@ app.get('/api/search', async (req, res) => {
     tasks.push(searchDeezer(rawQuery, searchType, perLimit));
   }
   if (requestedSet.has('spotify')) {
-    tasks.push(searchSpotify(rawQuery, searchType, spotifyToken, Math.min(perLimit, 10)));
+    tasks.push(searchSpotify(rawQuery, searchType, spotifyToken ?? null, Math.min(perLimit, 10)));
   }
   if (requestedSet.has('soundcloud')) {
-    tasks.push(searchSoundCloud(rawQuery, soundcloudToken, Math.min(perLimit, 14)));
+    tasks.push(searchSoundCloud(rawQuery, soundcloudToken ?? null, Math.min(perLimit, 14)));
   }
   if (requestedSet.has('youtube-music')) {
-    tasks.push(searchYouTubeMusic(rawQuery, youtubeToken, Math.min(perLimit, 12), country));
+    tasks.push(searchYouTubeMusic(rawQuery, youtubeToken ?? null, Math.min(perLimit, 12), country));
   }
   if (requestedSet.has('tidal')) {
-    tasks.push(searchTidal(rawQuery, tidalToken, country, Math.min(perLimit, 12)));
+    tasks.push(searchTidal(rawQuery, tidalToken ?? null, country, Math.min(perLimit, 12)));
   }
 
   const outcomes = await Promise.all(tasks);
@@ -1297,9 +1375,9 @@ app.post('/api/queue/recommendations', async (req, res) => {
       country,
       count,
       tokens: {
-        spotify: spotifyToken,
-        soundcloud: soundcloudToken,
-        youtube: youtubeToken,
+        spotify: spotifyToken ?? null,
+        soundcloud: soundcloudToken ?? null,
+        youtube: youtubeToken ?? null,
       },
     });
 

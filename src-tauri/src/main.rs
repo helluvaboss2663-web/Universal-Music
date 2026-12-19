@@ -74,6 +74,16 @@ async fn fetch_itunes_json(
     resp.text().await.map_err(|e| e.to_string())
 }
 
+#[tauri::command]
+fn open_external_url(app: tauri::AppHandle, url: String) -> Result<(), String> {
+    if !url.starts_with("https://") {
+        return Err("Only https URLs are allowed".to_string());
+    }
+    app.opener()
+        .open_url(&url, None::<&str>)
+        .map_err(|e| e.to_string())
+}
+
 async fn check_for_desktop_update(app: tauri::AppHandle) {
     let current_version = app.package_info().version.to_string();
     let endpoint = option_env!("APP_UPDATE_URL").unwrap_or(DEFAULT_VERSION_ENDPOINT);
@@ -136,7 +146,7 @@ fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
-        .invoke_handler(tauri::generate_handler![fetch_itunes_json])
+        .invoke_handler(tauri::generate_handler![fetch_itunes_json, open_external_url])
         .setup(|app| {
             let handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {

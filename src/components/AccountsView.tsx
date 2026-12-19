@@ -95,18 +95,134 @@ export function AccountsView({
 
   const popupRef = useRef<Window | null>(null);
   const pollTimerRef = useRef<number | null>(null);
+  const pairPollTimerRef = useRef<number | null>(null);
+  const pairTimeoutRef = useRef<number | null>(null);
+  const pairInFlightRef = useRef(false);
+  const activePairIdRef = useRef<string | null>(null);
+
+  const createPairId = (): string => {
+    const bytes = new Uint8Array(24);
+    window.crypto.getRandomValues(bytes);
+    return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+  };
 
   const stopPolling = () => {
     if (pollTimerRef.current !== null) {
       window.clearInterval(pollTimerRef.current);
       pollTimerRef.current = null;
     }
+    if (pairPollTimerRef.current !== null) {
+      window.clearInterval(pairPollTimerRef.current);
+      pairPollTimerRef.current = null;
+    }
+    if (pairTimeoutRef.current !== null) {
+      window.clearTimeout(pairTimeoutRef.current);
+      pairTimeoutRef.current = null;
+    }
+    pairInFlightRef.current = false;
+    activePairIdRef.current = null;
+  };
+
+  const resolveOAuthStartOrigin = (): string => {
+    const candidate = (statusData?.oauthStartOrigin || '').trim();
+    if (candidate) {
+      try {
+        const parsed = new URL(candidate);
+        if (
+          parsed.protocol === 'https:' ||
+          parsed.hostname === 'localhost' ||
+          parsed.hostname === '127.0.0.1'
+        ) {
+          return parsed.origin;
+        }
+      } catch {
+        // Fall through to default API origin
+      }
+    }
+    return getApiOrigin();
+  };
+
+  const claimPairOnce = async (
+    pairId: string,
+  ): Promise<'resolved' | 'pending' | 'missing'> => {
+    if (pairInFlightRef.current) return 'pending';
+    pairInFlightRef.current = true;
+    try {
+      const resp = await fetch('/api/auth/claim-pair', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        body: JSON.stringify({ pairId }),
+      });
+      if (!resp.ok) return 'pending';
+      const data = (await resp.json()) as {
+        ready?: boolean;
+        ok?: boolean;
+        error?: string;
+        missing?: boolean;
+      };
+      if (activePairIdRef.current !== pairId) return 'resolved';
+      if (data.ready === true && data.ok === true) {
+        stopPolling();
+        popupRef.current = null;
+        setConnectingProvider(null);
+        setActionError(null);
+        onRefresh();
+        return 'resolved';
+      }
+      if (data.ready === true && data.ok === false) {
+        stopPolling();
+        popupRef.current = null;
+        setConnectingProvider(null);
+        setActionError(
+          String(
+            data.error ||
+              (lang === 'de'
+                ? 'OAuth-Anmeldung fehlgeschlagen.'
+                : 'OAuth sign-in failed.'),
+          ),
+        );
+        return 'resolved';
+      }
+      return data.missing ? 'missing' : 'pending';
+    } catch {
+      return 'pending';
+    } finally {
+      pairInFlightRef.current = false;
+    }
+  };
+
+  const startPairPolling = (pairId: string) => {
+    activePairIdRef.current = pairId;
+    if (pairPollTimerRef.current !== null) {
+      window.clearInterval(pairPollTimerRef.current);
+    }
+    if (pairTimeoutRef.current !== null) {
+      window.clearTimeout(pairTimeoutRef.current);
+    }
+
+    pairPollTimerRef.current = window.setInterval(() => {
+      if (activePairIdRef.current !== pairId) return;
+      void claimPairOnce(pairId);
+    }, 1500);
+
+    pairTimeoutRef.current = window.setTimeout(() => {
+      if (activePairIdRef.current !== pairId) return;
+      stopPolling();
+      popupRef.current = null;
+      setConnectingProvider(null);
+      setActionError(
+        lang === 'de'
+          ? 'Die Anmeldung hat zu lange gedauert. Bitte versuche es erneut und prüfe, ob die Web-App aktuell veröffentlicht ist.'
+          : 'Sign-in timed out. Please try again and ensure the web app is published.',
+      );
+    }, 120_000);
   };
 
   useEffect(() => {
     const handleMessage = (event: MessageEvent) => {
       if (!isTrustedOAuthOrigin(event.origin)) return;
-      if (!popupRef.current || event.source !== popupRef.current) return;
+      if (popupRef.current && event.source && event.source !== popupRef.current) return;
 
       if (event.data?.type === 'OAUTH_AUTH_SUCCESS') {
         stopPolling();
@@ -161,34 +277,84 @@ export function AccountsView({
     const providerId = mapPlatformToOAuthId(platform);
     if (!providerId) return;
 
+    stopPolling();
     setActionError(null);
     setConnectingProvider(platform);
 
-    // Open popup synchronously pointing to our live backend /start route so the CSRF
-    // state cookie is created in the exact same first-party popup jar as /auth/callback.
-    const startUrl = `${getApiOrigin()}/api/auth/${providerId}/start`;
+    const pairId = createPairId();
+    const oauthStartOrigin = resolveOAuthStartOrigin();
+
+    if (isTauriDesktop()) {
+      const startUrl = `${oauthStartOrigin}/api/auth/${providerId}/start?pair=${pairId}&desktop=1`;
+      const tauriInternals = (
+        window as unknown as {
+          __TAURI_INTERNALS__?: {
+            invoke?: (cmd: string, args?: Record<string, unknown>) => Promise<unknown>;
+          };
+        }
+      ).__TAURI_INTERNALS__;
+
+      if (!tauriInternals || typeof tauriInternals.invoke !== 'function') {
+        setConnectingProvider(null);
+        setActionError(
+          lang === 'de'
+            ? 'Standard-Browser konnte nicht geöffnet werden. Bitte installiere die neueste Version (v1.0.5) der Desktop-App.'
+            : 'Could not open the system browser. Please install the latest desktop app version (v1.0.5).',
+        );
+        return;
+      }
+
+      startPairPolling(pairId);
+      void tauriInternals.invoke('open_external_url', { url: startUrl }).catch(() => {
+        stopPolling();
+        setConnectingProvider(null);
+        setActionError(
+          lang === 'de'
+            ? 'Standard-Browser konnte nicht gestartet werden. Bitte aktualisiere auf Universal Music v1.0.5 und versuche es erneut.'
+            : 'Could not launch the system browser. Please update to Universal Music v1.0.5 and try again.',
+        );
+      });
+      return;
+    }
+
+    // Open popup synchronously pointing to the exact callback origin so the CSRF state
+    // cookie lands in the same first-party cookie jar as /auth/callback.
+    const opener = encodeURIComponent(window.location.origin);
+    const startUrl = `${oauthStartOrigin}/api/auth/${providerId}/start?pair=${pairId}&opener=${opener}`;
     const popup = window.open(startUrl, 'um_oauth_popup', 'width=560,height=700');
     if (!popup) {
       setConnectingProvider(null);
-      setActionError(
-        isTauriDesktop()
-          ? lang === 'de'
-            ? 'Anmeldefenster wurde in der Desktop-App blockiert. Bitte verbinde dich einmal im Browser oder prüfe, ob die Web-App veröffentlicht wurde.'
-            : 'Sign-in popup was blocked in the desktop app. Please connect via browser or ensure the web app is published.'
-          : t.accounts.popupBlocked,
-      );
+      setActionError(t.accounts.popupBlocked);
       return;
     }
 
     popupRef.current = popup;
-    stopPolling();
+    startPairPolling(pairId);
+
     pollTimerRef.current = window.setInterval(() => {
-      if (!popup.closed) return;
-      stopPolling();
+      let isClosed = false;
+      try {
+        isClosed = Boolean(popup.closed);
+      } catch {
+        // Cross-origin COOP policies may block reading popup.closed; rely on pair polling.
+        return;
+      }
+      if (!isClosed) return;
+      if (pollTimerRef.current !== null) {
+        window.clearInterval(pollTimerRef.current);
+        pollTimerRef.current = null;
+      }
       popupRef.current = null;
-      setConnectingProvider(null);
-      onRefresh();
-    }, 500);
+
+      void (async () => {
+        const result = await claimPairOnce(pairId);
+        if (result !== 'resolved' && activePairIdRef.current === pairId) {
+          stopPolling();
+          setConnectingProvider(null);
+          onRefresh();
+        }
+      })();
+    }, 600);
   };
 
   const handleDisconnect = async (platform: MusicPlatformId) => {

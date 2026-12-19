@@ -48,6 +48,7 @@ export interface PlatformAccountInfo {
 
 export interface AccountsStatusResponse {
   redirectUri: string | null;
+  oauthStartOrigin?: string | null;
   adminUnlocked?: boolean;
   platforms: Partial<Record<MusicPlatformId, PlatformAccountInfo>>;
 }

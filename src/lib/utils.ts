@@ -39,6 +39,15 @@ export function safeExternalUrl(url: string | null | undefined): string | null {
   }
 }
 
+const TRUSTED_OAUTH_ORIGINS = new Set([
+  'https://universal-music.ai.studio',
+  'https://universal-music-112392693156.europe-west3.run.app',
+]);
+
 export function isTrustedOAuthOrigin(origin: string): boolean {
-  return origin === window.location.origin || origin === getApiOrigin();
+  return (
+    origin === window.location.origin ||
+    origin === getApiOrigin() ||
+    TRUSTED_OAUTH_ORIGINS.has(origin)
+  );
 }
