@@ -568,14 +568,59 @@ export default function App() {
     try {
       await signInWithGoogle();
     } catch (err) {
+      const code =
+        typeof err === 'object' && err !== null && 'code' in err
+          ? String((err as { code?: unknown }).code || '')
+          : '';
       const msg = err instanceof Error ? err.message : '';
-      if (msg.includes('popup-closed-by-user') || msg.includes('cancelled-popup-request')) {
+      const combined = `${code} ${msg}`;
+      if (
+        combined.includes('popup-closed-by-user') ||
+        combined.includes('cancelled-popup-request')
+      ) {
         return;
       }
+      if (combined.includes('unauthorized-domain')) {
+        const host = window.location.hostname || 'tauri.localhost';
+        setAuthError(
+          lang === 'de'
+            ? `Diese Desktop-Adresse („${host}“) ist in Firebase Auth noch nicht freigegeben. Füge „${host}“ in der Firebase Console unter Authentication → Settings → Authorized domains hinzu oder melde dich in der Web-App im Browser an.`
+            : `This desktop origin (“${host}”) is not authorized in Firebase Auth yet. Add “${host}” under Authentication → Settings → Authorized domains in the Firebase Console, or sign in via the web app in your browser.`,
+        );
+        return;
+      }
+      if (combined.includes('popup-blocked')) {
+        setAuthError(
+          lang === 'de'
+            ? 'Anmelde-Popup wurde blockiert. Bitte Popups erlauben und erneut versuchen.'
+            : 'Sign-in popup was blocked. Please allow popups and try again.',
+        );
+        return;
+      }
+      if (
+        combined.includes('operation-not-supported-in-this-environment') ||
+        combined.includes('web-storage-unsupported')
+      ) {
+        setAuthError(
+          lang === 'de'
+            ? 'Google-Popup wird in dieser Desktop-Umgebung nicht unterstützt. Bitte nutze die Anmeldung im Browser über die veröffentlichte Web-App.'
+            : 'Google popup sign-in is not supported in this desktop environment. Please sign in via the published web app in your browser.',
+        );
+        return;
+      }
+      if (combined.includes('network-request-failed')) {
+        setAuthError(
+          lang === 'de'
+            ? 'Netzwerkfehler bei der Google-Anmeldung. Bitte Internetverbindung prüfen.'
+            : 'Network error during Google sign-in. Please check your internet connection.',
+        );
+        return;
+      }
+      const detail = code || msg;
       setAuthError(
         lang === 'de'
-          ? 'Google-Anmeldung fehlgeschlagen. Bitte Popups erlauben und erneut versuchen.'
-          : 'Google sign-in failed. Please allow popups and try again.',
+          ? `Google-Anmeldung fehlgeschlagen${detail ? ` (${detail})` : ''}.`
+          : `Google sign-in failed${detail ? ` (${detail})` : ''}.`,
       );
     } finally {
       setAuthBusy(false);

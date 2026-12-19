@@ -61,6 +61,12 @@ export function getExpectedOrigin(): string {
   return new URL(getAppUrl()).origin;
 }
 
+const ALLOWED_TAURI_ORIGINS = new Set([
+  'http://tauri.localhost',
+  'https://tauri.localhost',
+  'tauri://localhost',
+]);
+
 export function isAllowedRequestOrigin(
   originHeader: string | undefined,
   hostHeader?: string | undefined,
@@ -68,6 +74,7 @@ export function isAllowedRequestOrigin(
   if (!originHeader) return false;
   try {
     if (originHeader === getExpectedOrigin()) return true;
+    if (ALLOWED_TAURI_ORIGINS.has(originHeader)) return true;
     const parsed = new URL(originHeader);
     if (
       hostHeader &&
@@ -302,7 +309,17 @@ export function renderOAuthCallbackHtml(
       (function () {
         var msg = ${safeJson};
         if (window.opener) {
-          window.opener.postMessage(msg, window.location.origin);
+          var targets = [
+            window.location.origin,
+            'http://tauri.localhost',
+            'https://tauri.localhost',
+            'tauri://localhost',
+          ];
+          for (var i = 0; i < targets.length; i++) {
+            try {
+              window.opener.postMessage(msg, targets[i]);
+            } catch (_e) {}
+          }
           window.close();
         } else {
           window.location.href = '/';

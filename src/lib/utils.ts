@@ -1,3 +1,5 @@
+import { getApiOrigin } from './tauriBridge';
+
 export function formatDuration(ms: number | null | undefined): string {
   if (!ms || !Number.isFinite(ms) || ms <= 0) return '–';
   const totalSeconds = Math.floor(ms / 1000);
@@ -38,5 +40,5 @@ export function safeExternalUrl(url: string | null | undefined): string | null {
 }
 
 export function isTrustedOAuthOrigin(origin: string): boolean {
-  return origin === window.location.origin;
+  return origin === window.location.origin || origin === getApiOrigin();
 }

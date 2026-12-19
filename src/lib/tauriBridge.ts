@@ -24,7 +24,7 @@ export function isTauriDesktop(): boolean {
   );
 }
 
-function getRemoteApiBase(): string {
+export function getRemoteApiBase(): string {
   try {
     const custom = localStorage.getItem('um_api_base_url')?.trim();
     if (custom && /^https?:\/\//i.test(custom)) {
@@ -34,6 +34,17 @@ function getRemoteApiBase(): string {
     // Ignore storage errors
   }
   return DEFAULT_API_BASE;
+}
+
+export function getApiOrigin(): string {
+  if (isTauriDesktop()) {
+    try {
+      return new URL(getRemoteApiBase()).origin;
+    } catch {
+      return DEFAULT_API_BASE;
+    }
+  }
+  return typeof window !== 'undefined' ? window.location.origin : DEFAULT_API_BASE;
 }
 
 function jsonResponse(data: unknown, status = 200): Response {
@@ -218,19 +229,22 @@ async function handleLocalApiFallback(
           status: 'disconnected',
           displayName: null,
           configured: false,
-          detail: 'Online-Backend erforderlich für Spotify OAuth.',
+          detail:
+            'Das Online-Backend ist nicht erreichbar (erst nach Publish verfügbar). Spotify-Login braucht den laufenden Server.',
         },
         soundcloud: {
           status: 'disconnected',
           displayName: null,
           configured: false,
-          detail: 'Online-Backend erforderlich für SoundCloud-Streams.',
+          detail:
+            'Das Online-Backend ist nicht erreichbar (erst nach Publish verfügbar). SoundCloud-Login braucht den laufenden Server.',
         },
         'youtube-music': {
           status: 'disconnected',
           displayName: null,
           configured: false,
-          detail: 'Online-Backend erforderlich für YouTube Music.',
+          detail:
+            'Das Online-Backend ist nicht erreichbar (erst nach Publish verfügbar). YouTube-Login braucht den laufenden Server.',
         },
         deezer: {
           status: 'disconnected',

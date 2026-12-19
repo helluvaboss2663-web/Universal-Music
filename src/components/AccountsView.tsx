@@ -17,6 +17,7 @@ import type {
 } from '../types';
 import { getCopy } from '../lib/i18n';
 import { ALL_PLATFORM_IDS, PLATFORM_META } from '../lib/presets';
+import { getApiOrigin, isTauriDesktop } from '../lib/tauriBridge';
 import { isTrustedOAuthOrigin, safeExternalUrl } from '../lib/utils';
 import { PlatformMark } from './PlatformMark';
 
@@ -128,13 +129,19 @@ export function AccountsView({
     setActionError(null);
     setConnectingProvider(platform);
 
-    // Open popup synchronously pointing to our top-level /start route so the CSRF
+    // Open popup synchronously pointing to our live backend /start route so the CSRF
     // state cookie is created in the exact same first-party popup jar as /auth/callback.
-    const startUrl = `${window.location.origin}/api/auth/${providerId}/start`;
+    const startUrl = `${getApiOrigin()}/api/auth/${providerId}/start`;
     const popup = window.open(startUrl, 'um_oauth_popup', 'width=560,height=700');
     if (!popup) {
       setConnectingProvider(null);
-      setActionError(t.accounts.popupBlocked);
+      setActionError(
+        isTauriDesktop()
+          ? lang === 'de'
+            ? 'Anmeldefenster wurde in der Desktop-App blockiert. Bitte verbinde dich einmal im Browser oder prüfe, ob die Web-App veröffentlicht wurde.'
+            : 'Sign-in popup was blocked in the desktop app. Please connect via browser or ensure the web app is published.'
+          : t.accounts.popupBlocked,
+      );
       return;
     }
 
