@@ -17,7 +17,14 @@ import type {
 } from '../types';
 import { getCopy } from '../lib/i18n';
 import { ALL_PLATFORM_IDS, PLATFORM_META } from '../lib/presets';
-import { getApiOrigin, isTauriDesktop } from '../lib/tauriBridge';
+import {
+  getApiOrigin,
+  getRemoteApiBase,
+  isTauriDesktop,
+  resetBackendOfflineCache,
+  setRemoteApiBase,
+  testRemoteApiBase,
+} from '../lib/tauriBridge';
 import { isTrustedOAuthOrigin, safeExternalUrl } from '../lib/utils';
 import { PlatformMark } from './PlatformMark';
 
@@ -57,6 +64,34 @@ export function AccountsView({
   const [connectingProvider, setConnectingProvider] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [copiedUri, setCopiedUri] = useState(false);
+  const inDesktop = isTauriDesktop();
+  const [serverUrlInput, setServerUrlInput] = useState<string>(() =>
+    inDesktop ? getRemoteApiBase() : '',
+  );
+  const [serverCheckBusy, setServerCheckBusy] = useState(false);
+  const [serverCheckResult, setServerCheckResult] = useState<{
+    ok: boolean;
+    message: string;
+  } | null>(null);
+
+  const handleSaveServerUrl = async () => {
+    setServerCheckBusy(true);
+    setServerCheckResult(null);
+    const saved = setRemoteApiBase(serverUrlInput);
+    setServerUrlInput(saved);
+    const res = await testRemoteApiBase(saved);
+    setServerCheckResult({ ok: res.ok, message: res.message });
+    setServerCheckBusy(false);
+    if (res.ok) {
+      resetBackendOfflineCache();
+      onRefresh();
+    }
+  };
+
+  const handleRefreshClick = () => {
+    resetBackendOfflineCache();
+    onRefresh();
+  };
 
   const popupRef = useRef<Window | null>(null);
   const pollTimerRef = useRef<number | null>(null);
@@ -206,7 +241,7 @@ export function AccountsView({
           </div>
           <button
             type="button"
-            onClick={onRefresh}
+            onClick={handleRefreshClick}
             className="inline-flex items-center gap-2 px-3.5 py-1.5 um-radius-sm border border-[var(--um-border)] text-xs font-medium text-[var(--um-text-primary)] um-hover-surface whitespace-nowrap shrink-0 um-accent-ring"
           >
             <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
@@ -231,12 +266,58 @@ export function AccountsView({
           </div>
           <button
             type="button"
-            onClick={onRefresh}
+            onClick={handleRefreshClick}
             className="inline-flex items-center gap-2 px-4 py-2 um-radius-sm border border-[var(--um-border)] text-xs font-medium text-[var(--um-text-primary)] um-hover-surface whitespace-nowrap shrink-0 self-start sm:self-end um-accent-ring"
           >
             <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
             <span>{t.accounts.refresh}</span>
           </button>
+        </section>
+      )}
+
+      {inDesktop && (
+        <section className="um-glass um-radius p-5 space-y-3 border border-[var(--um-border-strong)]">
+          <div className="space-y-1">
+            <h2 className="text-sm font-semibold text-[var(--um-text-primary)]">
+              {lang === 'de' ? 'Backend-Server-URL (Desktop-App)' : 'Backend Server URL (Desktop App)'}
+            </h2>
+            <p className="text-xs text-[var(--um-text-secondary)] leading-relaxed">
+              {lang === 'de'
+                ? 'Füge hier die echte veröffentlichte Web-App-URL aus dem Publish-Dialog ein (nicht die ais-pre- Vorschau-URL, falls diese 404 liefert), damit Spotify-, SoundCloud- und YouTube-Logins funktionieren.'
+                : 'Paste the live published web app URL from the Publish dialog here so Spotify, SoundCloud, and YouTube logins connect properly.'}
+            </p>
+          </div>
+          <div className="flex flex-col sm:flex-row gap-2">
+            <input
+              type="url"
+              value={serverUrlInput}
+              onChange={(e) => setServerUrlInput(e.target.value)}
+              placeholder="https://deine-app.run.app"
+              className="flex-1 h-10 px-3 um-radius-sm bg-black/25 dark:bg-black/40 border border-[var(--um-border)] text-xs font-mono-num text-[var(--um-text-primary)] focus:outline-none focus:border-[var(--um-accent)]"
+            />
+            <button
+              type="button"
+              onClick={() => void handleSaveServerUrl()}
+              disabled={serverCheckBusy}
+              className="h-10 px-4 um-radius-sm um-accent-bg text-[#090b0f] text-xs font-semibold hover:brightness-110 disabled:opacity-50 whitespace-nowrap shrink-0 um-accent-ring"
+            >
+              {serverCheckBusy
+                ? lang === 'de'
+                  ? 'Prüfe…'
+                  : 'Checking…'
+                : lang === 'de'
+                  ? 'Speichern & Prüfen'
+                  : 'Save & Test'}
+            </button>
+          </div>
+          {serverCheckResult && (
+            <p
+              role="status"
+              className={`text-xs ${serverCheckResult.ok ? 'text-emerald-400' : 'text-amber-300'}`}
+            >
+              {serverCheckResult.message}
+            </p>
+          )}
         </section>
       )}
 

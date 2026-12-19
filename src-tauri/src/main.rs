@@ -6,7 +6,7 @@ use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
 use tauri_plugin_opener::OpenerExt;
 
 const DEFAULT_VERSION_ENDPOINT: &str =
-    "https://ais-pre-oprrx74uzfqjaulmg3nhvp-670999598247.europe-west3.run.app/api/app/version";
+    "https://universal-music.ai.studio/api/app/version";
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]

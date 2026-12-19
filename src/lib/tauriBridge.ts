@@ -10,8 +10,7 @@ import type {
   TrackItem,
 } from '../types';
 
-const DEFAULT_API_BASE =
-  'https://ais-pre-oprrx74uzfqjaulmg3nhvp-670999598247.europe-west3.run.app';
+const DEFAULT_API_BASE = 'https://universal-music.ai.studio';
 
 export function isTauriDesktop(): boolean {
   if (typeof window === 'undefined') return false;
@@ -27,7 +26,11 @@ export function isTauriDesktop(): boolean {
 export function getRemoteApiBase(): string {
   try {
     const custom = localStorage.getItem('um_api_base_url')?.trim();
-    if (custom && /^https?:\/\//i.test(custom)) {
+    if (
+      custom &&
+      /^https?:\/\//i.test(custom) &&
+      !custom.includes('ais-pre-oprrx74uzfqjaulmg3nhvp')
+    ) {
       return custom.replace(/\/+$/, '');
     }
   } catch {
@@ -45,6 +48,69 @@ export function getApiOrigin(): string {
     }
   }
   return typeof window !== 'undefined' ? window.location.origin : DEFAULT_API_BASE;
+}
+
+export function setRemoteApiBase(rawUrl: string): string {
+  const trimmed = rawUrl.trim().replace(/\/+$/, '');
+  try {
+    if (!trimmed) {
+      localStorage.removeItem('um_api_base_url');
+    } else if (/^https?:\/\//i.test(trimmed)) {
+      localStorage.setItem('um_api_base_url', trimmed);
+    }
+  } catch {
+    // Ignore storage errors
+  }
+  backendOfflineUntil = 0;
+  return getRemoteApiBase();
+}
+
+export function resetBackendOfflineCache(): void {
+  backendOfflineUntil = 0;
+}
+
+export async function testRemoteApiBase(rawUrl: string): Promise<{
+  ok: boolean;
+  status: number;
+  message: string;
+}> {
+  const cleaned = rawUrl.trim().replace(/\/+$/, '');
+  if (!/^https?:\/\//i.test(cleaned)) {
+    return {
+      ok: false,
+      status: 0,
+      message: 'Bitte eine gültige URL mit https:// eingeben.',
+    };
+  }
+  try {
+    const resp = await fetch(`${cleaned}/api/app/version`, {
+      cache: 'no-store',
+    });
+    const ct = (resp.headers.get('content-type') || '').toLowerCase();
+    if (resp.ok && ct.includes('application/json')) {
+      return { ok: true, status: resp.status, message: 'Server erfolgreich verbunden!' };
+    }
+    if (resp.status === 404) {
+      return {
+        ok: false,
+        status: 404,
+        message:
+          'Diese Adresse liefert HTTP 404. Kopiere die echte veröffentlichte URL aus dem Publish-Dialog (nicht die ais-pre- Vorschau-URL).',
+      };
+    }
+    return {
+      ok: false,
+      status: resp.status,
+      message: `Server antwortet mit HTTP ${resp.status} (kein API-JSON).`,
+    };
+  } catch {
+    return {
+      ok: false,
+      status: 0,
+      message:
+        'Server nicht erreichbar (CORS oder Netzwerkfehler). Prüfe, ob die URL öffentlich zugänglich ist.',
+    };
+  }
 }
 
 function jsonResponse(data: unknown, status = 200): Response {
@@ -524,7 +590,6 @@ export function installTauriApiBridge(): void {
   bridgeInstalled = true;
 
   const nativeFetch = window.fetch.bind(window);
-  const remoteBase = getRemoteApiBase();
 
   window.fetch = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
     const rawUrl =
@@ -555,7 +620,7 @@ export function installTauriApiBridge(): void {
       return handleLocalApiFallback(nativeFetch, parsed, init);
     }
 
-    const remoteUrl = `${remoteBase}${parsed.pathname}${parsed.search}`;
+    const remoteUrl = `${getRemoteApiBase()}${parsed.pathname}${parsed.search}`;
     try {
       const resp = await nativeFetch(remoteUrl, {
         ...init,

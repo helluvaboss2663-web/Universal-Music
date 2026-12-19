@@ -1,6 +1,6 @@
 [package]
 name = "universal-music"
-version = "1.0.3"
+version = "1.0.4"
 description = "Plattformübergreifende Musik-Desktop-App mit zentraler Suche und anpassbarem Design"
 edition = "2021"
 rust-version = "1.77"
