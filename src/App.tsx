@@ -31,6 +31,7 @@ import type {
   TrackItem,
 } from './types';
 import {
+  consumeGoogleRedirectResult,
   saveAdminModePreference,
   signInWithGoogle,
   signOutAccount,
@@ -554,6 +555,30 @@ export default function App() {
           if (active) setAuthReady(true);
         }
       })();
+    });
+
+    void consumeGoogleRedirectResult().catch((err) => {
+      if (!active) return;
+      const code =
+        typeof err === 'object' && err !== null && 'code' in err
+          ? String((err as { code?: unknown }).code || '')
+          : '';
+      const msg = err instanceof Error ? err.message : '';
+      const combined = `${code} ${msg}`;
+      if (combined.includes('unauthorized-domain')) {
+        const host = window.location.hostname || 'tauri.localhost';
+        setAuthError(
+          langRef.current === 'de'
+            ? `Diese Desktop-Adresse („${host}“) ist in Firebase Auth noch nicht freigegeben. Füge „${host}“ unter Authentication → Settings → Authorized domains hinzu.`
+            : `This desktop origin (“${host}”) is not authorized in Firebase Auth yet.`,
+        );
+      } else if (code || msg) {
+        setAuthError(
+          langRef.current === 'de'
+            ? `Google-Anmeldung fehlgeschlagen (${code || msg}).`
+            : `Google sign-in failed (${code || msg}).`,
+        );
+      }
     });
 
     return () => {

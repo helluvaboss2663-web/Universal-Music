@@ -29,6 +29,51 @@ fn is_newer_version(remote: &str, current: &str) -> bool {
     parse_semver(remote) > parse_semver(current)
 }
 
+#[tauri::command]
+async fn fetch_itunes_json(
+    term: String,
+    country: String,
+    entity: String,
+    limit: u32,
+) -> Result<String, String> {
+    let allowed_entity = match entity.as_str() {
+        "song" | "album" | "musicArtist" => entity.as_str(),
+        _ => "song",
+    };
+    let safe_country = if country.len() == 2 && country.chars().all(|c| c.is_ascii_alphabetic()) {
+        country.to_ascii_uppercase()
+    } else {
+        "DE".to_string()
+    };
+    let safe_limit = limit.clamp(1, 50);
+    let limit_str = safe_limit.to_string();
+
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(10))
+        .user_agent("UniversalMusic/1.0")
+        .build()
+        .map_err(|e| e.to_string())?;
+
+    let resp = client
+        .get("https://itunes.apple.com/search")
+        .query(&[
+            ("term", term.as_str()),
+            ("country", safe_country.as_str()),
+            ("media", "music"),
+            ("entity", allowed_entity),
+            ("limit", limit_str.as_str()),
+        ])
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+
+    if !resp.status().is_success() {
+        return Err(format!("HTTP {}", resp.status()));
+    }
+
+    resp.text().await.map_err(|e| e.to_string())
+}
+
 async fn check_for_desktop_update(app: tauri::AppHandle) {
     let current_version = app.package_info().version.to_string();
     let endpoint = option_env!("APP_UPDATE_URL").unwrap_or(DEFAULT_VERSION_ENDPOINT);
@@ -91,6 +136,7 @@ fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
+        .invoke_handler(tauri::generate_handler![fetch_itunes_json])
         .setup(|app| {
             let handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {

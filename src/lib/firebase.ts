@@ -1,9 +1,13 @@
 import { initializeApp } from 'firebase/app';
 import {
   GoogleAuthProvider,
+  browserLocalPersistence,
   getAuth,
+  getRedirectResult,
   onAuthStateChanged,
+  setPersistence,
   signInWithPopup,
+  signInWithRedirect,
   signOut,
   type User,
 } from 'firebase/auth';
@@ -17,6 +21,7 @@ import {
   updateDoc,
 } from 'firebase/firestore';
 import firebaseConfig from '../../firebase-applet-config.json';
+import { isTauriDesktop } from './tauriBridge';
 
 export const PRIMARY_ADMIN_EMAIL = 'helluvaboss2663@gmail.com';
 
@@ -96,7 +101,30 @@ export function subscribeAuthState(
   return onAuthStateChanged(auth, cb);
 }
 
-export async function signInWithGoogle(): Promise<User> {
+const desktopMode = isTauriDesktop();
+if (desktopMode) {
+  void setPersistence(auth, browserLocalPersistence).catch(() => {
+    // Ignore persistence fallback errors
+  });
+}
+
+let redirectResultPromise: Promise<User | null> | null = null;
+export function consumeGoogleRedirectResult(): Promise<User | null> {
+  if (!desktopMode) return Promise.resolve(null);
+  if (!redirectResultPromise) {
+    redirectResultPromise = getRedirectResult(auth).then((cred) => cred?.user ?? null);
+  }
+  return redirectResultPromise;
+}
+
+export async function signInWithGoogle(): Promise<User | null> {
+  if (desktopMode) {
+    await setPersistence(auth, browserLocalPersistence).catch(() => {
+      // Continue with default persistence if browserLocalPersistence unavailable
+    });
+    await signInWithRedirect(auth, googleProvider);
+    return null;
+  }
   const cred = await signInWithPopup(auth, googleProvider);
   return cred.user;
 }

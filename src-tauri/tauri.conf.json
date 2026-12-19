@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Universal Music",
-  "version": "1.0.2",
+  "version": "1.0.3",
   "identifier": "com.universalmusic.desktop",
   "build": {
     "beforeDevCommand": "npm run dev",
@@ -25,7 +25,7 @@
       }
     ],
     "security": {
-      "csp": "default-src 'self' https: http://tauri.localhost https://tauri.localhost data: blob:; connect-src 'self' https: http://tauri.localhost https://tauri.localhost wss:; script-src 'self' 'unsafe-inline' 'unsafe-eval' https:; media-src 'self' https: data: blob:; img-src 'self' https: data: blob:; frame-src 'self' https:; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com data:;"
+      "csp": "default-src 'self' https: http://tauri.localhost https://tauri.localhost data: blob:; connect-src 'self' https: https://itunes.apple.com https://lrclib.net http://tauri.localhost https://tauri.localhost wss:; script-src 'self' 'unsafe-inline' 'unsafe-eval' https: https://itunes.apple.com; media-src 'self' https: data: blob:; img-src 'self' https: data: blob:; frame-src 'self' https:; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com data:;"
     }
   },
   "bundle": {

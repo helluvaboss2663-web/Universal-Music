@@ -112,6 +112,64 @@ function mapItunesItem(entry: ItunesSearchEntry, fallbackType: SearchType): Trac
   };
 }
 
+let jsonpCounter = 0;
+
+function fetchItunesJsonp(
+  term: string,
+  country: string,
+  entity: 'song' | 'album' | 'musicArtist',
+  limit: number,
+): Promise<{ results?: ItunesSearchEntry[] } | null> {
+  return new Promise((resolve) => {
+    if (typeof document === 'undefined') {
+      resolve(null);
+      return;
+    }
+    const cbName = `__um_itunes_cb_${Date.now()}_${++jsonpCounter}`;
+    const script = document.createElement('script');
+    const win = window as unknown as Record<string, unknown>;
+    let settled = false;
+
+    const cleanup = () => {
+      if (settled) return;
+      settled = true;
+      window.clearTimeout(timer);
+      try {
+        delete win[cbName];
+      } catch {
+        win[cbName] = undefined;
+      }
+      script.remove();
+    };
+
+    const timer = window.setTimeout(() => {
+      cleanup();
+      resolve(null);
+    }, 8000);
+
+    win[cbName] = (payload: { results?: ItunesSearchEntry[] }) => {
+      cleanup();
+      resolve(payload);
+    };
+
+    const url = new URL('https://itunes.apple.com/search');
+    url.searchParams.set('term', term);
+    url.searchParams.set('country', country || 'DE');
+    url.searchParams.set('media', 'music');
+    url.searchParams.set('entity', entity);
+    url.searchParams.set('limit', String(limit));
+    url.searchParams.set('callback', cbName);
+
+    script.src = url.toString();
+    script.async = true;
+    script.onerror = () => {
+      cleanup();
+      resolve(null);
+    };
+    document.head.appendChild(script);
+  });
+}
+
 async function fetchItunesCatalog(
   nativeFetch: typeof fetch,
   term: string,
@@ -119,21 +177,65 @@ async function fetchItunesCatalog(
   entity: 'song' | 'album' | 'musicArtist',
   limit = 20,
 ): Promise<TrackItem[]> {
-  const url = new URL('https://itunes.apple.com/search');
-  url.searchParams.set('term', term);
-  url.searchParams.set('country', country || 'DE');
-  url.searchParams.set('media', 'music');
-  url.searchParams.set('entity', entity);
-  url.searchParams.set('limit', String(limit));
-
-  const resp = await nativeFetch(url.toString());
-  if (!resp.ok) return [];
-  const data = (await resp.json()) as { results?: ItunesSearchEntry[] };
   const sType: SearchType =
     entity === 'album' ? 'album' : entity === 'musicArtist' ? 'artist' : 'song';
-  return (data.results ?? [])
-    .map((entry) => mapItunesItem(entry, sType))
-    .filter((item): item is TrackItem => Boolean(item));
+  const parseResults = (data: { results?: ItunesSearchEntry[] } | null): TrackItem[] =>
+    (data?.results ?? [])
+      .map((entry) => mapItunesItem(entry, sType))
+      .filter((item): item is TrackItem => Boolean(item));
+
+  // Layer 1: Native Rust command inside Tauri Windows app (immune to CORS/CSP/WebView2 blocks)
+  const tauriInternals = (
+    window as unknown as {
+      __TAURI_INTERNALS__?: {
+        invoke?: (cmd: string, args?: Record<string, unknown>) => Promise<unknown>;
+      };
+    }
+  ).__TAURI_INTERNALS__;
+  if (tauriInternals && typeof tauriInternals.invoke === 'function') {
+    try {
+      const rawJson = await tauriInternals.invoke('fetch_itunes_json', {
+        term,
+        country: country || 'DE',
+        entity,
+        limit,
+      });
+      if (typeof rawJson === 'string' && rawJson.trim()) {
+        const parsed = JSON.parse(rawJson) as { results?: ItunesSearchEntry[] };
+        const mapped = parseResults(parsed);
+        if (mapped.length > 0) return mapped;
+      }
+    } catch {
+      // Fall through to browser fetch
+    }
+  }
+
+  // Layer 2: Direct CORS fetch with credentials omitted
+  try {
+    const url = new URL('https://itunes.apple.com/search');
+    url.searchParams.set('term', term);
+    url.searchParams.set('country', country || 'DE');
+    url.searchParams.set('media', 'music');
+    url.searchParams.set('entity', entity);
+    url.searchParams.set('limit', String(limit));
+
+    const resp = await nativeFetch(url.toString(), {
+      credentials: 'omit',
+      headers: { Accept: 'application/json' },
+    });
+    if (resp.ok) {
+      const text = await resp.text();
+      const data = JSON.parse(text) as { results?: ItunesSearchEntry[] };
+      const mapped = parseResults(data);
+      if (mapped.length > 0) return mapped;
+    }
+  } catch {
+    // Fall through to JSONP
+  }
+
+  // Layer 3: JSONP script fallback
+  const jsonpData = await fetchItunesJsonp(term, country || 'DE', entity, limit);
+  return parseResults(jsonpData);
 }
 
 function buildFallbackSearchResponse(
@@ -415,6 +517,7 @@ async function handleLocalApiFallback(
 }
 
 let bridgeInstalled = false;
+let backendOfflineUntil = 0;
 
 export function installTauriApiBridge(): void {
   if (bridgeInstalled || !isTauriDesktop()) return;
@@ -447,17 +550,28 @@ export function installTauriApiBridge(): void {
       return nativeFetch(input, init);
     }
 
+    // If the remote server recently returned 404/CORS error/HTML, skip waiting and answer instantly
+    if (Date.now() < backendOfflineUntil) {
+      return handleLocalApiFallback(nativeFetch, parsed, init);
+    }
+
     const remoteUrl = `${remoteBase}${parsed.pathname}${parsed.search}`;
     try {
       const resp = await nativeFetch(remoteUrl, {
         ...init,
         credentials: init?.credentials ?? 'include',
       });
-      if (resp.status !== 404 && resp.status !== 502 && resp.status !== 503) {
+      const contentType = (resp.headers.get('content-type') || '').toLowerCase();
+      if (resp.ok && contentType.includes('application/json')) {
+        backendOfflineUntil = 0;
         return resp;
       }
-    } catch {
-      // Backend unreachable or not yet published -> use direct public fallback
+      backendOfflineUntil = Date.now() + 120_000;
+    } catch (err) {
+      if (init?.signal?.aborted) {
+        throw err;
+      }
+      backendOfflineUntil = Date.now() + 120_000;
     }
 
     return handleLocalApiFallback(nativeFetch, parsed, init);
