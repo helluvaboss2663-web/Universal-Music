@@ -773,11 +773,18 @@ export function SettingsView({
                   <div className="flex flex-wrap items-center justify-between gap-3 p-3.5 um-radius-sm bg-amber-500/10 border border-amber-500/30 text-xs text-amber-200">
                     <div className="flex items-start gap-2 min-w-0 flex-1">
                       <ShieldAlert className="w-4 h-4 shrink-0 mt-0.5 text-amber-400" />
-                      <span>
-                        {lang === 'de'
-                          ? 'Bitte bestätige kurz deine E-Mail-Adresse, um den Cloud-Sync für deine User-ID zu aktivieren. Solange werden deine Daten getrennt lokal unter dieser User-ID gespeichert.'
-                          : 'Please verify your email address to enable cloud sync for your User ID. Meanwhile your data is stored separately locally under this User ID.'}
-                      </span>
+                      <div className="space-y-1">
+                        <p>
+                          {lang === 'de'
+                            ? 'Bitte bestätige kurz deine E-Mail-Adresse, um den Cloud-Sync für deine User-ID zu aktivieren. Solange werden deine Daten getrennt lokal unter dieser User-ID gespeichert.'
+                            : 'Please verify your email address to enable cloud sync for your User ID. Meanwhile your data is stored separately locally under this User ID.'}
+                        </p>
+                        <p className="text-[11px] text-amber-300/80">
+                          {lang === 'de'
+                            ? 'Keine Mail erhalten? Prüfe deinen Spam-/Junk-Ordner auf eine Nachricht von noreply@polar-cider-43x0l.firebaseapp.com und klicke danach auf „Link senden“ (max. 1× pro Minute).'
+                            : 'No email yet? Check your spam/junk folder for a message from noreply@polar-cider-43x0l.firebaseapp.com before clicking “Resend link”.'}
+                        </p>
+                      </div>
                     </div>
                     <div className="flex items-center gap-2 shrink-0">
                       <button

@@ -337,20 +337,60 @@ export async function searchSpotify(
   const spType =
     searchType === 'album' ? 'album' : searchType === 'artist' ? 'artist' : 'track';
 
-  try {
+  const runSearchRequest = async (token: string): Promise<Response> => {
     const url = new URL('https://api.spotify.com/v1/search');
     url.searchParams.set('q', query);
     url.searchParams.set('type', spType);
     // Spotify Web API Development Mode restricts /v1/search limit to 1–10.
     url.searchParams.set('limit', String(Math.min(Math.max(1, limit), 10)));
-
-    const resp = await fetch(url.toString(), {
+    return fetch(url.toString(), {
       headers: {
-        Authorization: `Bearer ${bearerToken}`,
+        Authorization: `Bearer ${token}`,
         Accept: 'application/json',
       },
       signal: AbortSignal.timeout(8000),
     });
+  };
+
+  try {
+    let resp: Response | null = null;
+    try {
+      resp = await runSearchRequest(bearerToken);
+    } catch {
+      resp = null;
+    }
+
+    // If a connected user token fails (e.g., 403 for non-Premium / non-allowlisted users in Dev Mode,
+    // or 401 expired, or transient failure), transparently fall back to app client_credentials token
+    if (
+      !usingAppToken &&
+      (!resp || resp.status === 401 || resp.status === 403 || !resp.ok) &&
+      clientId &&
+      clientSecret
+    ) {
+      const appToken = await getSpotifyAppAccessToken(clientId, clientSecret);
+      if (appToken) {
+        try {
+          const fallbackResp = await runSearchRequest(appToken);
+          if (fallbackResp.ok || !resp) {
+            resp = fallbackResp;
+            usingAppToken = true;
+          }
+        } catch {
+          // Keep original response error below
+        }
+      }
+    }
+
+    if (!resp) {
+      return {
+        platform: 'spotify',
+        status: 'error',
+        message: 'Verbindung zu Spotify fehlgeschlagen.',
+        items: [],
+        fallbackSearchUrl,
+      };
+    }
 
     if (resp.status === 401) {
       if (usingAppToken) {
@@ -360,6 +400,17 @@ export async function searchSpotify(
         platform: 'spotify',
         status: 'auth_required',
         message: 'Spotify-Sitzung abgelaufen. Bitte erneut anmelden.',
+        items: [],
+        fallbackSearchUrl,
+      };
+    }
+
+    if (resp.status === 403) {
+      return {
+        platform: 'spotify',
+        status: 'error',
+        message:
+          'Spotify blockiert die Suche für dieses Konto (im Spotify Development Mode sind Premium und Nutzer-Freigabe im Developer Dashboard erforderlich).',
         items: [],
         fallbackSearchUrl,
       };

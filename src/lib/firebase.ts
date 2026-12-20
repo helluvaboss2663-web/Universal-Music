@@ -370,11 +370,34 @@ export async function signInWithEmail(email: string, password: string): Promise<
   return cred.user;
 }
 
+async function sendVerificationEmailReliable(user: User, lang: 'de' | 'en' = 'de'): Promise<void> {
+  auth.languageCode = lang;
+  try {
+    await sendEmailVerification(user, { url: 'https://universal-music.ai.studio' });
+  } catch (err) {
+    const code =
+      typeof err === 'object' && err !== null && 'code' in err
+        ? String((err as { code?: unknown }).code || '')
+        : '';
+    // If action URL domain isn't allowlisted yet or fails, retry with Firebase default handler
+    if (
+      code.includes('unauthorized-continue-uri') ||
+      code.includes('invalid-continue-uri') ||
+      code.includes('missing-continue-uri')
+    ) {
+      await sendEmailVerification(user);
+      return;
+    }
+    throw err;
+  }
+}
+
 export async function registerWithEmail(
   email: string,
   password: string,
   displayName?: string,
-): Promise<User> {
+  lang: 'de' | 'en' = 'de',
+): Promise<{ user: User; verificationSent: boolean; verificationError?: string }> {
   const cred = await createUserWithEmailAndPassword(auth, email.trim(), password);
   const cleanName = (displayName || email.split('@')[0] || 'User').trim().slice(0, 120);
   if (cleanName) {
@@ -382,15 +405,23 @@ export async function registerWithEmail(
       // Non-fatal if profile name update fails
     });
   }
-  await sendEmailVerification(cred.user).catch(() => {
-    // Non-fatal; user can resend in Settings
-  });
-  return cred.user;
+  try {
+    await sendVerificationEmailReliable(cred.user, lang);
+    return { user: cred.user, verificationSent: true };
+  } catch (err) {
+    const code =
+      typeof err === 'object' && err !== null && 'code' in err
+        ? String((err as { code?: unknown }).code || '')
+        : err instanceof Error
+          ? err.message
+          : 'send-failed';
+    return { user: cred.user, verificationSent: false, verificationError: code };
+  }
 }
 
-export async function sendVerificationEmailToCurrentUser(): Promise<void> {
+export async function sendVerificationEmailToCurrentUser(lang: 'de' | 'en' = 'de'): Promise<void> {
   if (!auth.currentUser) throw new Error('Kein Benutzer angemeldet');
-  await sendEmailVerification(auth.currentUser);
+  await sendVerificationEmailReliable(auth.currentUser, lang);
 }
 
 export async function sendPasswordReset(email: string): Promise<void> {
@@ -706,6 +737,7 @@ export async function loadUserCloudData(uid: string): Promise<UserCloudData | nu
         playlists.push({
           id: typeof plData.playlistId === 'string' ? plData.playlistId : plDoc.id,
           name: typeof plData.name === 'string' ? plData.name : 'Playlist',
+          coverUrl: typeof plData.coverUrl === 'string' ? plData.coverUrl : null,
           createdAt:
             typeof plData.createdAtIso === 'string'
               ? plData.createdAtIso
@@ -850,20 +882,31 @@ export async function syncRecentUpsert(
   );
 }
 
+function sanitizePlaylistCoverUrl(raw: string | null | undefined): string | null {
+  if (!raw || typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 120_000) return null;
+  if (/^https?:\/\//i.test(trimmed)) return trimmed;
+  if (/^data:image\/(jpeg|jpg|png|webp);base64,/i.test(trimmed)) return trimmed;
+  return null;
+}
+
 export async function syncPlaylistUpsert(uid: string, playlist: Playlist): Promise<void> {
   if (!canSyncCloud(uid)) return;
   const safePlId = toSafeDocKey(playlist.id);
   const path = `users/${uid}/playlists/${safePlId}`;
   const name = playlist.name.trim().slice(0, 120) || 'Playlist';
+  const coverUrl = sanitizePlaylistCoverUrl(playlist.coverUrl);
   await upsertScopedDoc(
     path,
     {
       ownerId: uid,
       playlistId: safePlId,
       name,
+      coverUrl,
       createdAtIso: playlist.createdAt.slice(0, 40),
     },
-    { name },
+    { name, coverUrl },
   );
 }
 

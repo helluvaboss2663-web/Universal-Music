@@ -120,6 +120,7 @@ export function CoverArt({
       onError={() => setFailed(true)}
       className={`${sizeClass} shrink-0 um-radius-sm object-cover bg-black/20 border border-[var(--um-border)]`}
       loading="lazy"
+      decoding="async"
     />
   );
 }

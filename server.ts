@@ -393,8 +393,13 @@ app.get('/api/accounts/status', async (req, res) => {
         avatarUrl: spotifyToken?.avatarUrl || null,
         profileUrl: spotifyToken?.profileUrl || null,
         configured: configured.spotify,
+        isPremium: spotifyToken?.accountProduct
+          ? spotifyToken.accountProduct === 'premium'
+          : null,
         detail: spotifyToken
-          ? 'OAuth-Konto verbunden – Live-Suche & Spotify Vollstream (mit Premium) aktiv'
+          ? spotifyToken.accountProduct === 'free'
+            ? 'Spotify Free verbunden – Suche & Hörproben aktiv (Vollstream benötigt Premium)'
+            : 'OAuth-Konto verbunden – Live-Suche & Spotify Vollstream (mit Premium) aktiv'
           : configured.spotify
             ? 'Anmeldung erforderlich – Klicke auf Verbinden'
             : showAdminDetails
@@ -875,6 +880,7 @@ app.get(['/auth/callback', '/auth/callback/'], async (req, res) => {
       let displayName = 'Spotify Konto';
       let avatarUrl: string | undefined;
       let profileUrl: string | undefined;
+      let accountProduct: string | undefined;
       try {
         const meResp = await fetch('https://api.spotify.com/v1/me', {
           headers: { Authorization: `Bearer ${tokenData.access_token}` },
@@ -884,12 +890,14 @@ app.get(['/auth/callback', '/auth/callback/'], async (req, res) => {
           const me = (await meResp.json()) as {
             display_name?: string;
             id?: string;
+            product?: string;
             images?: Array<{ url?: string }>;
             external_urls?: { spotify?: string };
           };
           displayName = me.display_name || me.id || displayName;
           avatarUrl = me.images?.[0]?.url;
           profileUrl = me.external_urls?.spotify;
+          accountProduct = typeof me.product === 'string' ? me.product.toLowerCase() : undefined;
         }
       } catch {
         // Optional profile lookup failure shouldn't invalidate login
@@ -901,6 +909,7 @@ app.get(['/auth/callback', '/auth/callback/'], async (req, res) => {
         expiresAt: Date.now() + (tokenData.expires_in ?? 3600) * 1000,
         displayName,
         avatarUrl,
+        accountProduct,
         profileUrl,
       });
     } else if (provider === 'soundcloud') {
@@ -1220,6 +1229,36 @@ app.get('/api/auth/spotify/sdk-token', async (req, res) => {
     return;
   }
 
+  let product = record.accountProduct;
+  if (!product) {
+    try {
+      const meResp = await fetch('https://api.spotify.com/v1/me', {
+        headers: { Authorization: `Bearer ${record.accessToken}` },
+        signal: AbortSignal.timeout(5000),
+      });
+      if (meResp.ok) {
+        const me = (await meResp.json()) as { product?: string };
+        if (typeof me.product === 'string' && me.product.trim()) {
+          product = me.product.trim().toLowerCase();
+          saveProviderToken(sid, 'spotify', { ...record, accountProduct: product });
+        }
+      } else if (meResp.status === 403) {
+        product = 'restricted';
+        saveProviderToken(sid, 'spotify', { ...record, accountProduct: product });
+      }
+    } catch {
+      // Fall through silently
+    }
+  }
+
+  if (product && product !== 'premium') {
+    res.status(403).json({
+      error: 'Spotify Web Playback SDK erfordert Spotify Premium.',
+      code: 'premium_required',
+    });
+    return;
+  }
+
   res.json({ accessToken: record.accessToken, expiresAt: record.expiresAt });
 });
 
@@ -1412,7 +1451,7 @@ app.get('/api/search', async (req, res) => {
   const country = /^[A-Z]{2}$/.test(countryRaw.toUpperCase()) ? countryRaw.toUpperCase() : 'DE';
 
   const sid = req.cookies?.[SESSION_COOKIE_NAME] as string | undefined;
-  const spotifyToken = getProviderToken(sid, 'spotify');
+  const spotifyToken = await refreshSpotifyTokenIfNeeded(sid);
   const soundcloudToken = getProviderToken(sid, 'soundcloud');
   const youtubeToken = await refreshYouTubeTokenIfNeeded(
     sid,
@@ -1699,7 +1738,7 @@ app.post('/api/queue/recommendations', async (req, res) => {
       typeof body.count === 'number' && Number.isFinite(body.count) ? body.count : 8;
 
     const sid = req.cookies?.[SESSION_COOKIE_NAME] as string | undefined;
-    const spotifyToken = getProviderToken(sid, 'spotify');
+    const spotifyToken = await refreshSpotifyTokenIfNeeded(sid);
     const soundcloudToken = getProviderToken(sid, 'soundcloud');
     const youtubeToken = await refreshYouTubeTokenIfNeeded(
       sid,

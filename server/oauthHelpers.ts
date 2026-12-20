@@ -58,6 +58,7 @@ export interface ProviderTokenRecord {
   displayName?: string;
   avatarUrl?: string;
   accountId?: string;
+  accountProduct?: string;
   profileUrl?: string;
   lastError?: string;
 }

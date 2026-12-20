@@ -21,6 +21,7 @@ import type {
   BgSizeMode,
   HomeLayoutMode,
   Language,
+  RecentWallpaperEntry,
   TrackItem,
 } from '../types';
 import { getCopy } from '../lib/i18n';
@@ -36,8 +37,11 @@ interface AppearanceViewProps {
   lang: Language;
   appearance: AppearanceSettings;
   customWallpaperUrl: string | null;
+  recentWallpapers?: RecentWallpaperEntry[];
+  historyCustomUrls?: Record<string, string>;
   previewTracks?: TrackItem[];
   onUpdate: (patch: Partial<AppearanceSettings>) => void;
+  onSelectRecentWallpaper?: (entry: RecentWallpaperEntry) => void;
   onUploadWallpaper: (file: File) => Promise<void>;
   onRemoveCustomWallpaper: () => Promise<void>;
   onResetAll: () => Promise<void>;
@@ -65,8 +69,11 @@ export function AppearanceView({
   lang,
   appearance,
   customWallpaperUrl,
+  recentWallpapers = [],
+  historyCustomUrls = {},
   previewTracks = [],
   onUpdate,
+  onSelectRecentWallpaper,
   onUploadWallpaper,
   onRemoveCustomWallpaper,
   onResetAll,
@@ -593,6 +600,74 @@ export function AppearanceView({
                   </div>
                 </div>
               </button>
+            </div>
+          )}
+
+          {/* Last 5 used backgrounds */}
+          {recentWallpapers.length > 0 && (
+            <div className="space-y-2.5">
+              <div className="flex items-center justify-between text-xs">
+                <span className="font-medium text-[var(--um-text-secondary)]">
+                  {lang === 'de' ? 'Zuletzt benutzt' : 'Recently used'}
+                </span>
+                <span className="font-mono-num text-[11px] text-[var(--um-text-muted)]">
+                  {recentWallpapers.length}/5
+                </span>
+              </div>
+              <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2.5">
+                {recentWallpapers.slice(0, 5).map((entry) => {
+                  const thumbUrl =
+                    entry.source === 'preset' && entry.presetId
+                      ? PRESET_WALLPAPERS.find((w) => w.id === entry.presetId)?.url ?? null
+                      : entry.customBlobId
+                        ? historyCustomUrls[entry.customBlobId] ?? null
+                        : null;
+                  const active =
+                    entry.source === 'preset'
+                      ? appearance.wallpaperSource === 'preset' &&
+                        appearance.wallpaperPresetId === entry.presetId
+                      : appearance.wallpaperSource === 'custom' &&
+                        Boolean(entry.label) &&
+                        appearance.wallpaperCustomName === entry.label;
+                  if (!thumbUrl) return null;
+                  return (
+                    <button
+                      key={entry.id}
+                      type="button"
+                      onClick={() => {
+                        if (onSelectRecentWallpaper) {
+                          onSelectRecentWallpaper(entry);
+                        } else if (entry.source === 'preset' && entry.presetId) {
+                          onUpdate({
+                            wallpaperSource: 'preset',
+                            wallpaperPresetId: entry.presetId,
+                            themeId: 'custom',
+                          });
+                        }
+                      }}
+                      title={entry.label}
+                      className={`group relative aspect-[16/9] um-radius-sm overflow-hidden border transition-all um-accent-ring ${
+                        active
+                          ? 'border-[var(--um-accent)] ring-1 ring-[var(--um-accent)]/50'
+                          : 'border-[var(--um-border)] hover:border-[var(--um-border-strong)]'
+                      }`}
+                    >
+                      <img
+                        src={thumbUrl}
+                        alt={entry.label}
+                        loading="lazy"
+                        decoding="async"
+                        className="w-full h-full object-cover group-hover:scale-[1.04] transition-transform duration-300"
+                      />
+                      <div className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/85 via-black/35 to-transparent px-2 py-1.5 text-left">
+                        <span className="block text-[10px] font-medium text-white truncate">
+                          {entry.label}
+                        </span>
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
             </div>
           )}
 

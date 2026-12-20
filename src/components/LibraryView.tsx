@@ -3,17 +3,19 @@ import {
   Check,
   Heart,
   History,
+  ImagePlus,
   Link2,
   ListMusic,
   Loader2,
   Pencil,
   Play,
   Plus,
+  RotateCcw,
   Search,
   Trash2,
   X,
 } from 'lucide-react';
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import type {
   Language,
   MusicPlatformId,
@@ -46,6 +48,10 @@ interface LibraryViewProps {
   onCreatePlaylist: (name: string) => string;
   onCreatePlaylistAndAdd: (name: string, track: TrackItem) => void;
   onRenamePlaylist: (playlistId: string, newName: string) => void;
+  onUpdatePlaylist?: (
+    playlistId: string,
+    patch: { name?: string; coverUrl?: string | null },
+  ) => void;
   onDeletePlaylist: (playlistId: string) => void;
   onRemoveFromPlaylist: (playlistId: string, trackId: string) => void;
   onMoveTrackInPlaylist: (playlistId: string, index: number, direction: -1 | 1) => void;
@@ -55,7 +61,39 @@ interface LibraryViewProps {
   onAddToQueue?: (track: TrackItem) => void;
 }
 
-function PlaylistMosaic({ tracks, sizeClass = 'w-14 h-14' }: { tracks: TrackItem[]; sizeClass?: string }) {
+function PlaylistMosaic({
+  tracks,
+  coverUrl,
+  sizeClass = 'w-14 h-14',
+}: {
+  tracks: TrackItem[];
+  coverUrl?: string | null;
+  sizeClass?: string;
+}) {
+  const [imgFailed, setImgFailed] = useState(false);
+
+  useEffect(() => {
+    setImgFailed(false);
+  }, [coverUrl]);
+
+  if (coverUrl && !imgFailed) {
+    return (
+      <div
+        className={`${sizeClass} shrink-0 um-radius-sm overflow-hidden border border-[var(--um-border)] bg-black/30`}
+      >
+        <img
+          src={coverUrl}
+          alt="Playlist Cover"
+          referrerPolicy="no-referrer"
+          loading="lazy"
+          decoding="async"
+          onError={() => setImgFailed(true)}
+          className="w-full h-full object-cover"
+        />
+      </div>
+    );
+  }
+
   const covers = tracks
     .map((tr) => tr.coverUrl)
     .filter((url): url is string => Boolean(url))
@@ -85,11 +123,53 @@ function PlaylistMosaic({ tracks, sizeClass = 'w-14 h-14' }: { tracks: TrackItem
           src={url}
           alt=""
           referrerPolicy="no-referrer"
+          loading="lazy"
+          decoding="async"
           className="w-full h-full object-cover"
         />
       ))}
     </div>
   );
+}
+
+async function resizePlaylistCoverFile(file: File): Promise<string> {
+  const mime = (file.type || '').toLowerCase();
+  if (!['image/png', 'image/jpeg', 'image/jpg', 'image/webp'].includes(mime)) {
+    throw new Error('Bitte ein PNG-, JPG- oder WEBP-Bild wählen.');
+  }
+  const objectUrl = URL.createObjectURL(file);
+  try {
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const el = new Image();
+      el.onload = () => resolve(el);
+      el.onerror = () => reject(new Error('Bild konnte nicht gelesen werden.'));
+      el.src = objectUrl;
+    });
+    const maxDim = 320;
+    const scale = Math.min(1, maxDim / Math.max(img.naturalWidth || 1, img.naturalHeight || 1));
+    const targetW = Math.max(1, Math.round((img.naturalWidth || 320) * scale));
+    const targetH = Math.max(1, Math.round((img.naturalHeight || 320) * scale));
+    const canvas = document.createElement('canvas');
+    canvas.width = targetW;
+    canvas.height = targetH;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) throw new Error('Canvas wird nicht unterstützt.');
+    ctx.drawImage(img, 0, 0, targetW, targetH);
+
+    // Encode compact JPEG so it stays safely under Firestore 120KB limit
+    let quality = 0.84;
+    let dataUrl = canvas.toDataURL('image/jpeg', quality);
+    while (dataUrl.length > 110_000 && quality > 0.45) {
+      quality -= 0.1;
+      dataUrl = canvas.toDataURL('image/jpeg', quality);
+    }
+    if (dataUrl.length > 118_000) {
+      throw new Error('Bilddatei ist zu groß. Bitte ein kleineres Bild verwenden.');
+    }
+    return dataUrl;
+  } finally {
+    URL.revokeObjectURL(objectUrl);
+  }
 }
 
 function formatPlayedTime(iso: string, lang: Language): string {
@@ -123,6 +203,7 @@ export function LibraryView({
   onCreatePlaylist,
   onCreatePlaylistAndAdd,
   onRenamePlaylist,
+  onUpdatePlaylist,
   onDeletePlaylist,
   onRemoveFromPlaylist,
   onMoveTrackInPlaylist,
@@ -140,8 +221,12 @@ export function LibraryView({
   const [selectedPlaylistId, setSelectedPlaylistId] = useState<string | null>(
     playlists[0]?.id ?? null,
   );
-  const [renaming, setRenaming] = useState(false);
-  const [renameValue, setRenameValue] = useState('');
+  const [editingProfile, setEditingProfile] = useState(false);
+  const [editNameValue, setEditNameValue] = useState('');
+  const [editCoverValue, setEditCoverValue] = useState<string | null>(null);
+  const [editCoverUrlInput, setEditCoverUrlInput] = useState('');
+  const [editCoverError, setEditCoverError] = useState<string | null>(null);
+  const coverInputRef = useRef<HTMLInputElement | null>(null);
   const [platformFilter, setPlatformFilter] = useState<MusicPlatformId | 'all'>('all');
 
   // Direct cross-platform link importer
@@ -163,17 +248,58 @@ export function LibraryView({
     setNewPlaylistName('');
   };
 
-  const handleStartRename = () => {
+  const handleStartEditProfile = () => {
     if (!selectedPlaylist) return;
-    setRenameValue(selectedPlaylist.name);
-    setRenaming(true);
+    setEditNameValue(selectedPlaylist.name);
+    setEditCoverValue(selectedPlaylist.coverUrl ?? null);
+    setEditCoverUrlInput(
+      selectedPlaylist.coverUrl && /^https?:\/\//i.test(selectedPlaylist.coverUrl)
+        ? selectedPlaylist.coverUrl
+        : '',
+    );
+    setEditCoverError(null);
+    setEditingProfile(true);
   };
 
-  const handleConfirmRename = (e: React.FormEvent) => {
+  const handleCoverFileSelected = async (file: File | undefined) => {
+    if (!file) return;
+    setEditCoverError(null);
+    try {
+      const dataUrl = await resizePlaylistCoverFile(file);
+      setEditCoverValue(dataUrl);
+      setEditCoverUrlInput('');
+    } catch (err) {
+      setEditCoverError(err instanceof Error ? err.message : 'Bild konnte nicht geladen werden.');
+    }
+  };
+
+  const handleConfirmProfileEdit = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!selectedPlaylist || !renameValue.trim()) return;
-    onRenamePlaylist(selectedPlaylist.id, renameValue.trim());
-    setRenaming(false);
+    if (!selectedPlaylist) return;
+    const trimmedName = editNameValue.trim();
+    if (!trimmedName) return;
+
+    let finalCover = editCoverValue;
+    const typedUrl = editCoverUrlInput.trim();
+    if (typedUrl) {
+      if (!/^https?:\/\//i.test(typedUrl)) {
+        setEditCoverError(
+          lang === 'de'
+            ? 'Bitte eine gültige https:// Bild-URL eingeben.'
+            : 'Please enter a valid https:// image URL.',
+        );
+        return;
+      }
+      finalCover = typedUrl;
+    }
+
+    if (onUpdatePlaylist) {
+      onUpdatePlaylist(selectedPlaylist.id, { name: trimmedName, coverUrl: finalCover ?? null });
+    } else {
+      onRenamePlaylist(selectedPlaylist.id, trimmedName);
+    }
+    setEditingProfile(false);
+    setEditCoverError(null);
   };
 
   const handleAddByLink = async (e: React.FormEvent) => {
@@ -350,7 +476,7 @@ export function LibraryView({
                       onClick={() => {
                         setSelectedPlaylistId(pl.id);
                         setPlatformFilter('all');
-                        setRenaming(false);
+                        setEditingProfile(false);
                       }}
                       className={`w-full text-left p-2 um-radius-sm flex items-center gap-3 transition-colors border ${
                         active
@@ -360,6 +486,7 @@ export function LibraryView({
                     >
                       <PlaylistMosaic
                         tracks={pl.tracks.filter((tr) => enabledPlatforms[tr.platform])}
+                        coverUrl={pl.coverUrl}
                         sizeClass="w-11 h-11"
                       />
                       <div className="min-w-0 flex-1">
@@ -399,77 +526,78 @@ export function LibraryView({
               </div>
             ) : (
               <>
-                {/* Playlist Header with Mosaic */}
-                <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4 pb-4 border-b border-[var(--um-border)]">
-                  <div className="flex items-center gap-4 min-w-0">
-                    <PlaylistMosaic tracks={visiblePlaylistTracks} sizeClass="w-20 h-20" />
-                    <div className="min-w-0 space-y-1">
-                      {renaming ? (
-                        <form onSubmit={handleConfirmRename} className="flex items-center gap-2">
-                          <input
-                            type="text"
-                            value={renameValue}
-                            onChange={(e) => setRenameValue(e.target.value)}
-                            autoFocus
-                            className="px-2.5 py-1 um-radius-sm bg-black/30 border border-[var(--um-accent)] text-base font-semibold text-[var(--um-text-primary)] focus:outline-none"
-                          />
-                          <button
-                            type="submit"
-                            className="p-1.5 um-radius-sm um-accent-bg text-[#090b0f]"
-                            aria-label="Speichern"
-                          >
-                            <Check className="w-4 h-4" />
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => setRenaming(false)}
-                            className="p-1.5 um-radius-sm border border-[var(--um-border)] text-[var(--um-text-muted)]"
-                            aria-label="Abbrechen"
-                          >
-                            <X className="w-4 h-4" />
-                          </button>
-                        </form>
-                      ) : (
+                {/* Playlist Header with Editable Profile Cover & Name */}
+                <div className="space-y-4 pb-4 border-b border-[var(--um-border)]">
+                  <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
+                    <div className="flex items-center gap-4 min-w-0">
+                      <button
+                        type="button"
+                        onClick={handleStartEditProfile}
+                        title={
+                          lang === 'de' ? 'Playlist-Profil bearbeiten' : 'Edit playlist profile'
+                        }
+                        className="group relative shrink-0 um-radius-sm overflow-hidden um-accent-ring"
+                      >
+                        <PlaylistMosaic
+                          tracks={visiblePlaylistTracks}
+                          coverUrl={selectedPlaylist.coverUrl}
+                          sizeClass="w-20 h-20"
+                        />
+                        <span className="absolute inset-0 bg-black/55 opacity-0 group-hover:opacity-100 transition-opacity flex items-center justify-center text-white">
+                          <ImagePlus className="w-5 h-5" />
+                        </span>
+                      </button>
+                      <div className="min-w-0 space-y-1">
                         <div className="flex items-center gap-2 min-w-0">
                           <h2 className="text-xl sm:text-2xl font-bold text-[var(--um-text-primary)] truncate">
                             {selectedPlaylist.name}
                           </h2>
                           <button
                             type="button"
-                            onClick={handleStartRename}
-                            className="p-1.5 um-radius-sm text-[var(--um-text-muted)] hover:text-[var(--um-text-primary)] um-hover-surface shrink-0"
-                            title={lang === 'de' ? 'Umbenennen' : 'Rename'}
-                            aria-label={lang === 'de' ? 'Umbenennen' : 'Rename'}
+                            onClick={handleStartEditProfile}
+                            className="inline-flex items-center gap-1 px-2 py-1 um-radius-sm text-xs text-[var(--um-text-muted)] hover:text-[var(--um-text-primary)] um-hover-surface shrink-0 border border-transparent hover:border-[var(--um-border)]"
+                            title={
+                              lang === 'de'
+                                ? 'Profil & Cover bearbeiten'
+                                : 'Edit profile & cover'
+                            }
+                            aria-label={
+                              lang === 'de'
+                                ? 'Profil & Cover bearbeiten'
+                                : 'Edit profile & cover'
+                            }
                           >
                             <Pencil className="w-3.5 h-3.5" />
+                            <span className="hidden sm:inline">
+                              {lang === 'de' ? 'Profil' : 'Edit'}
+                            </span>
                           </button>
                         </div>
-                      )}
-                      <div className="flex flex-wrap items-center gap-2 text-xs text-[var(--um-text-muted)]">
-                        <span className="font-mono-num">
-                          {t.library.tracksCount(visiblePlaylistTracks.length)}
-                        </span>
-                        {playlistPlatforms.length > 0 && (
-                          <>
-                            <span aria-hidden="true">·</span>
-                            <span className="inline-flex items-center gap-1.5">
-                              {playlistPlatforms.map((pid) => (
-                                <span
-                                  key={pid}
-                                  className="inline-flex items-center gap-1 text-[var(--um-text-secondary)]"
-                                >
-                                  <PlatformMark platform={pid} size={13} />
-                                  <span>{PLATFORM_META[pid]?.shortLabel ?? pid}</span>
-                                </span>
-                              ))}
-                            </span>
-                          </>
-                        )}
+                        <div className="flex flex-wrap items-center gap-2 text-xs text-[var(--um-text-muted)]">
+                          <span className="font-mono-num">
+                            {t.library.tracksCount(visiblePlaylistTracks.length)}
+                          </span>
+                          {playlistPlatforms.length > 0 && (
+                            <>
+                              <span aria-hidden="true">·</span>
+                              <span className="inline-flex items-center gap-1.5">
+                                {playlistPlatforms.map((pid) => (
+                                  <span
+                                    key={pid}
+                                    className="inline-flex items-center gap-1 text-[var(--um-text-secondary)]"
+                                  >
+                                    <PlatformMark platform={pid} size={13} />
+                                    <span>{PLATFORM_META[pid]?.shortLabel ?? pid}</span>
+                                  </span>
+                                ))}
+                              </span>
+                            </>
+                          )}
+                        </div>
                       </div>
                     </div>
-                  </div>
 
-                  <div className="flex items-center gap-2 shrink-0">
+                    <div className="flex items-center gap-2 shrink-0">
                     {visiblePlaylistTracks.length > 0 && (
                       <button
                         type="button"
@@ -491,6 +619,195 @@ export function LibraryView({
                       <span>{t.library.delete}</span>
                     </button>
                   </div>
+                  </div>
+
+                  {editingProfile && (
+                    <form
+                      onSubmit={handleConfirmProfileEdit}
+                      className="p-4 um-radius-sm bg-black/20 dark:bg-black/30 border border-[var(--um-border-strong)] space-y-4"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-xs font-semibold uppercase tracking-wide text-[var(--um-text-secondary)]">
+                          {lang === 'de'
+                            ? 'Playlist-Profil bearbeiten'
+                            : 'Edit playlist profile'}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setEditingProfile(false);
+                            setEditCoverError(null);
+                          }}
+                          className="p-1 um-radius-sm text-[var(--um-text-muted)] hover:text-[var(--um-text-primary)] um-hover-surface"
+                          aria-label={lang === 'de' ? 'Schließen' : 'Close'}
+                        >
+                          <X className="w-4 h-4" />
+                        </button>
+                      </div>
+
+                      <div className="flex flex-col sm:flex-row gap-4">
+                        <div className="flex flex-col items-center gap-2 shrink-0">
+                          <PlaylistMosaic
+                            tracks={visiblePlaylistTracks}
+                            coverUrl={editCoverUrlInput.trim() || editCoverValue}
+                            sizeClass="w-24 h-24"
+                          />
+                          <input
+                            ref={coverInputRef}
+                            type="file"
+                            accept="image/png,image/jpeg,image/webp"
+                            className="hidden"
+                            onChange={(e) => {
+                              const file = e.target.files?.[0];
+                              e.target.value = '';
+                              void handleCoverFileSelected(file);
+                            }}
+                          />
+                          <div className="flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => coverInputRef.current?.click()}
+                              className="inline-flex items-center gap-1 px-2.5 py-1.5 um-radius-sm bg-[var(--um-panel-elevated)] border border-[var(--um-border)] text-[11px] font-medium text-[var(--um-text-primary)] hover:border-[var(--um-accent)]"
+                            >
+                              <ImagePlus className="w-3.5 h-3.5 um-accent-text" />
+                              <span>{lang === 'de' ? 'Bild' : 'Upload'}</span>
+                            </button>
+                            {(editCoverValue || editCoverUrlInput.trim()) && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setEditCoverValue(null);
+                                  setEditCoverUrlInput('');
+                                  setEditCoverError(null);
+                                }}
+                                title={
+                                  lang === 'de'
+                                    ? 'Zurück zur Auto-Collage'
+                                    : 'Reset to auto collage'
+                                }
+                                className="inline-flex items-center gap-1 px-2 py-1.5 um-radius-sm border border-[var(--um-border)] text-[11px] text-[var(--um-text-secondary)] hover:text-[var(--um-text-primary)] um-hover-surface"
+                              >
+                                <RotateCcw className="w-3 h-3" />
+                              </button>
+                            )}
+                          </div>
+                        </div>
+
+                        <div className="flex-1 min-w-0 space-y-3">
+                          <label className="block space-y-1">
+                            <span className="text-[11px] font-medium text-[var(--um-text-secondary)]">
+                              {lang === 'de' ? 'Playlist-Name' : 'Playlist name'}
+                            </span>
+                            <input
+                              type="text"
+                              value={editNameValue}
+                              onChange={(e) => setEditNameValue(e.target.value)}
+                              maxLength={120}
+                              autoFocus
+                              placeholder={lang === 'de' ? 'Playlist-Name' : 'Playlist name'}
+                              className="w-full px-3 py-2 um-radius-sm bg-black/25 dark:bg-white/5 border border-[var(--um-border)] text-sm text-[var(--um-text-primary)] placeholder:text-[var(--um-text-muted)] focus:outline-none focus:border-[var(--um-accent)]"
+                            />
+                          </label>
+
+                          <label className="block space-y-1">
+                            <span className="text-[11px] font-medium text-[var(--um-text-secondary)]">
+                              {lang === 'de'
+                                ? 'Oder Bild-URL (https://...)'
+                                : 'Or image URL (https://...)'}
+                            </span>
+                            <input
+                              type="url"
+                              value={editCoverUrlInput}
+                              onChange={(e) => {
+                                setEditCoverUrlInput(e.target.value);
+                                if (editCoverError) setEditCoverError(null);
+                              }}
+                              placeholder="https://..."
+                              className="w-full px-3 py-2 um-radius-sm bg-black/25 dark:bg-white/5 border border-[var(--um-border)] text-xs text-[var(--um-text-primary)] placeholder:text-[var(--um-text-muted)] focus:outline-none focus:border-[var(--um-accent)]"
+                            />
+                          </label>
+
+                          {(() => {
+                            const uniqueTrackCovers = Array.from(
+                              new Set(
+                                visiblePlaylistTracks
+                                  .map((tr) => tr.coverUrl)
+                                  .filter((u): u is string => Boolean(u)),
+                              ),
+                            ).slice(0, 8);
+                            if (uniqueTrackCovers.length === 0) return null;
+                            const activeCover = editCoverUrlInput.trim() || editCoverValue;
+                            return (
+                              <div className="space-y-1.5">
+                                <span className="text-[11px] font-medium text-[var(--um-text-secondary)] block">
+                                  {lang === 'de'
+                                    ? 'Oder Cover aus dieser Playlist wählen'
+                                    : 'Or pick a cover from this playlist'}
+                                </span>
+                                <div className="flex flex-wrap gap-1.5">
+                                  {uniqueTrackCovers.map((cover) => {
+                                    const isSelected = activeCover === cover;
+                                    return (
+                                      <button
+                                        key={cover}
+                                        type="button"
+                                        onClick={() => {
+                                          setEditCoverValue(cover);
+                                          setEditCoverUrlInput('');
+                                          setEditCoverError(null);
+                                        }}
+                                        className={`w-10 h-10 um-radius-sm overflow-hidden border transition-all ${
+                                          isSelected
+                                            ? 'border-[var(--um-accent)] ring-2 ring-[var(--um-accent)]/40 scale-105'
+                                            : 'border-[var(--um-border)] hover:border-[var(--um-border-strong)] opacity-85 hover:opacity-100'
+                                        }`}
+                                        title={
+                                          lang === 'de'
+                                            ? 'Als Playlist-Cover verwenden'
+                                            : 'Use as playlist cover'
+                                        }
+                                      >
+                                        <img
+                                          src={cover}
+                                          alt=""
+                                          referrerPolicy="no-referrer"
+                                          className="w-full h-full object-cover"
+                                        />
+                                      </button>
+                                    );
+                                  })}
+                                </div>
+                              </div>
+                            );
+                          })()}
+
+                          {editCoverError && (
+                            <p className="text-[11px] text-rose-400">{editCoverError}</p>
+                          )}
+
+                          <div className="flex flex-wrap items-center justify-end gap-2 pt-1">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setEditingProfile(false);
+                                setEditCoverError(null);
+                              }}
+                              className="px-3 py-1.5 um-radius-sm border border-[var(--um-border)] text-xs text-[var(--um-text-secondary)] hover:text-[var(--um-text-primary)] um-hover-surface"
+                            >
+                              {lang === 'de' ? 'Abbrechen' : 'Cancel'}
+                            </button>
+                            <button
+                              type="submit"
+                              className="inline-flex items-center gap-1.5 px-3.5 py-1.5 um-radius-sm um-accent-bg text-[#090b0f] text-xs font-semibold hover:brightness-110"
+                            >
+                              <Check className="w-3.5 h-3.5" />
+                              <span>{lang === 'de' ? 'Speichern' : 'Save'}</span>
+                            </button>
+                          </div>
+                        </div>
+                      </div>
+                    </form>
+                  )}
                 </div>
 
                 {/* Direct Link Importer for Spotify / SoundCloud / Apple Music / YouTube Music */}

@@ -904,7 +904,7 @@ export function HateOrLoveView({
             >
               <span
                 ref={hateBtnRef}
-                className="w-14 h-14 sm:w-16 sm:h-16 rounded-full bg-rose-500/15 border-2 border-rose-500/45 text-rose-400 flex items-center justify-center group-hover:bg-rose-500 group-hover:text-white transition-colors shadow-lg active:scale-95 will-change-transform"
+                className="w-14 h-14 sm:w-16 sm:h-16 rounded-full bg-rose-500/15 border-2 border-rose-500/45 text-rose-400 flex items-center justify-center group-hover:bg-rose-500 group-hover:text-white transition-colors shadow-lg active:scale-95"
               >
                 <X className="w-7 h-7" />
               </span>
@@ -939,7 +939,7 @@ export function HateOrLoveView({
             >
               <span
                 ref={loveBtnRef}
-                className="w-14 h-14 sm:w-16 sm:h-16 rounded-full bg-emerald-500/15 border-2 border-emerald-500/45 text-emerald-400 flex items-center justify-center group-hover:bg-emerald-500 group-hover:text-[#090b0f] transition-colors shadow-lg active:scale-95 will-change-transform"
+                className="w-14 h-14 sm:w-16 sm:h-16 rounded-full bg-emerald-500/15 border-2 border-emerald-500/45 text-emerald-400 flex items-center justify-center group-hover:bg-emerald-500 group-hover:text-[#090b0f] transition-colors shadow-lg active:scale-95"
               >
                 <Heart className="w-7 h-7 fill-current" />
               </span>

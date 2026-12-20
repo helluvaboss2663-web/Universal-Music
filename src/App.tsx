@@ -24,6 +24,7 @@ import type {
   PlayedTrackEntry,
   Playlist,
   QueueRecommendationsResponse,
+  RecentWallpaperEntry,
   RepeatMode,
   SavedSearchEntry,
   SearchResponse,
@@ -71,8 +72,12 @@ import {
 } from './lib/presets';
 import {
   deleteCustomWallpaperBlob,
+  deleteWallpaperHistoryBlob,
   loadCustomWallpaperBlob,
+  loadWallpaperHistoryBlob,
+  loadWallpaperHistoryThumb,
   saveCustomWallpaperBlob,
+  saveWallpaperHistoryBlob,
 } from './lib/wallpaperDb';
 import { AppearanceView } from './components/AppearanceView';
 import { HateOrLoveView } from './components/HateOrLoveView';
@@ -101,6 +106,7 @@ const STORAGE_KEYS = {
   swipes: 'um_swipes_v1',
   enabledPlatforms: 'um_enabled_platforms_v1',
   onboardingDone: 'um_onboarding_done_v1',
+  recentWallpapers: 'um_recent_wallpapers_v1',
 };
 
 function getScopedStorageKey(baseKey: string, uid: string | null | undefined): string {
@@ -191,6 +197,17 @@ function isValidSavedSearch(item: unknown): item is SavedSearchEntry {
     typeof candidate.id === 'string' &&
     typeof candidate.query === 'string' &&
     typeof candidate.type === 'string'
+  );
+}
+
+function isValidRecentWallpaper(item: unknown): item is RecentWallpaperEntry {
+  if (!item || typeof item !== 'object') return false;
+  const candidate = item as Partial<RecentWallpaperEntry>;
+  return (
+    typeof candidate.id === 'string' &&
+    (candidate.source === 'preset' || candidate.source === 'custom') &&
+    typeof candidate.label === 'string' &&
+    typeof candidate.usedAt === 'string'
   );
 }
 
@@ -296,6 +313,36 @@ export default function App() {
   // Custom wallpaper object URL (loaded from IndexedDB on boot)
   const [customWallpaperUrl, setCustomWallpaperUrl] = useState<string | null>(null);
   const customUrlRef = useRef<string | null>(null);
+  const appearanceRef = useRef<AppearanceSettings>(appearance);
+  appearanceRef.current = appearance;
+
+  // Last 5 used wallpapers (presets + custom IndexedDB blobs)
+  const [recentWallpapers, setRecentWallpapers] = useState<RecentWallpaperEntry[]>(() => {
+    const saved = readStorageArray<RecentWallpaperEntry>(
+      STORAGE_KEYS.recentWallpapers,
+      isValidRecentWallpaper,
+    ).slice(0, 5);
+    if (saved.length > 0) return saved;
+    if (appearance.wallpaperSource === 'preset' && appearance.wallpaperPresetId) {
+      const preset = PRESET_WALLPAPERS.find((w) => w.id === appearance.wallpaperPresetId);
+      if (preset) {
+        return [
+          {
+            id: `preset:${preset.id}`,
+            source: 'preset',
+            presetId: preset.id,
+            label: lang === 'de' ? preset.nameDe : preset.nameEn,
+            usedAt: new Date().toISOString(),
+          },
+        ];
+      }
+    }
+    return [];
+  });
+  const [historyCustomUrls, setHistoryCustomUrls] = useState<Record<string, string>>({});
+  const historyUrlsRef = useRef<Record<string, string>>({});
+  const recentWallpapersRef = useRef<RecentWallpaperEntry[]>(recentWallpapers);
+  recentWallpapersRef.current = recentWallpapers;
 
   // Live discovery state
   const [popular, setPopular] = useState<TrackItem[]>([]);
@@ -575,7 +622,18 @@ export default function App() {
     }
   }, [enabledPlatforms]);
 
-  // Load persisted custom wallpaper blob from IndexedDB
+  useEffect(() => {
+    try {
+      localStorage.setItem(
+        STORAGE_KEYS.recentWallpapers,
+        JSON.stringify(recentWallpapers.slice(0, 5)),
+      );
+    } catch {
+      // Ignore quota errors
+    }
+  }, [recentWallpapers]);
+
+  // Load persisted custom wallpaper blob & history custom wallpaper blobs from IndexedDB
   useEffect(() => {
     let active = true;
     loadCustomWallpaperBlob()
@@ -584,17 +642,75 @@ export default function App() {
         const url = URL.createObjectURL(blob);
         customUrlRef.current = url;
         setCustomWallpaperUrl(url);
+        // Seed recentWallpapers if the user already had a custom wallpaper before history tracking existed
+        if (
+          appearanceRef.current.wallpaperSource === 'custom' &&
+          recentWallpapersRef.current.length === 0
+        ) {
+          const seedId = 'cw-initial';
+          void saveWallpaperHistoryBlob(seedId, blob).catch(() => {});
+          setRecentWallpapers([
+            {
+              id: `custom:${seedId}`,
+              source: 'custom',
+              customBlobId: seedId,
+              label: appearanceRef.current.wallpaperCustomName || 'Eigenes Bild',
+              usedAt: new Date().toISOString(),
+            },
+          ]);
+        }
       })
       .catch(() => {
         // IndexedDB unavailable or empty
       });
+
     return () => {
       active = false;
       if (customUrlRef.current) {
         URL.revokeObjectURL(customUrlRef.current);
       }
+      for (const url of Object.values(historyUrlsRef.current)) {
+        URL.revokeObjectURL(url);
+      }
+      historyUrlsRef.current = {};
     };
   }, []);
+
+  // Load compact JPEG thumbnails for recent custom wallpapers ONLY while Appearance view is open,
+  // and immediately revoke object URLs when leaving so full-res bitmaps never sit idle in RAM.
+  useEffect(() => {
+    if (page !== 'appearance') {
+      const existingUrls = Object.values(historyUrlsRef.current);
+      if (existingUrls.length > 0) {
+        for (const url of existingUrls) {
+          URL.revokeObjectURL(url);
+        }
+        historyUrlsRef.current = {};
+        setHistoryCustomUrls({});
+      }
+      return;
+    }
+
+    let active = true;
+    for (const entry of recentWallpapers) {
+      if (entry.source !== 'custom' || !entry.customBlobId) continue;
+      const blobId = entry.customBlobId;
+      if (historyUrlsRef.current[blobId]) continue;
+      loadWallpaperHistoryThumb(blobId)
+        .then((blob) => {
+          if (!active || !blob || historyUrlsRef.current[blobId]) return;
+          const url = URL.createObjectURL(blob);
+          historyUrlsRef.current[blobId] = url;
+          setHistoryCustomUrls((prev) => ({ ...prev, [blobId]: url }));
+        })
+        .catch(() => {
+          // Ignore missing history blob
+        });
+    }
+    return () => {
+      active = false;
+    };
+  }, [page, recentWallpapers]);
 
   // Subscribe to Firebase Auth & check admin rights
   useEffect(() => {
@@ -970,12 +1086,20 @@ export default function App() {
       setAuthError(null);
       setAuthNotice(null);
       try {
-        await registerWithEmail(email, password, displayName);
-        setAuthNotice(
-          lang === 'de'
-            ? 'Konto erstellt! Wir haben dir einen Bestätigungslink per E-Mail geschickt.'
-            : 'Account created! We sent a verification link to your email.',
-        );
+        const result = await registerWithEmail(email, password, displayName, lang);
+        if (result.verificationSent) {
+          setAuthNotice(
+            lang === 'de'
+              ? `Konto erstellt! Bestätigungslink wurde an ${email.trim()} gesendet (Absender: noreply@polar-cider-43x0l.firebaseapp.com). Bitte prüfe auch deinen Spam-/Junk-Ordner.`
+              : `Account created! Verification link sent to ${email.trim()} (sender: noreply@polar-cider-43x0l.firebaseapp.com). Please also check your spam/junk folder.`,
+          );
+        } else {
+          setAuthError(
+            lang === 'de'
+              ? `Konto erstellt, aber die Bestätigungs-E-Mail konnte nicht gesendet werden (${result.verificationError || 'unbekannt'}). Bitte klicke unten auf „Link senden“.`
+              : `Account created, but the verification email could not be sent (${result.verificationError || 'unknown'}). Please click “Resend link” below.`,
+          );
+        }
       } catch (err) {
         setAuthError(formatEmailAuthError(err));
       } finally {
@@ -1011,11 +1135,12 @@ export default function App() {
     setAuthError(null);
     setAuthNotice(null);
     try {
-      await sendVerificationEmailToCurrentUser();
+      await sendVerificationEmailToCurrentUser(lang);
+      const targetEmail = authUserRef.current?.email || '';
       setAuthNotice(
         lang === 'de'
-          ? 'Bestätigungslink erneut gesendet. Bitte prüfe dein Postfach.'
-          : 'Verification email resent. Please check your inbox.',
+          ? `Bestätigungslink erneut${targetEmail ? ` an ${targetEmail}` : ''} gesendet (Absender: noreply@polar-cider-43x0l.firebaseapp.com). Bitte prüfe auch deinen Spam-/Junk-Ordner.`
+          : `Verification email resent${targetEmail ? ` to ${targetEmail}` : ''} (sender: noreply@polar-cider-43x0l.firebaseapp.com). Please also check your spam/junk folder.`,
       );
     } catch (err) {
       setAuthError(formatEmailAuthError(err));
@@ -1215,15 +1340,16 @@ export default function App() {
   );
 
   const spotifyConnected = accountsStatus?.platforms?.spotify?.status === 'connected';
+  const spotifyIsFree = accountsStatus?.platforms?.spotify?.isPremium === false;
   const volumeRef = useRef(getEffectiveVolume(audio));
 
   useEffect(() => {
     volumeRef.current = getEffectiveVolume(audio);
   }, [audio.volume, audio.muted, audio.boostPlus]);
 
-  // Initialize official Spotify Web Playback SDK when Spotify is connected
+  // Initialize official Spotify Web Playback SDK only when Spotify is connected and not known to be Free
   useEffect(() => {
-    if (!spotifyConnected) {
+    if (!spotifyConnected || spotifyIsFree) {
       sdkRef.current?.disconnect();
       sdkRef.current = null;
       setSpotifySdkReady(false);
@@ -1268,7 +1394,7 @@ export default function App() {
       }
       setSpotifySdkReady(false);
     };
-  }, [spotifyConnected]);
+  }, [spotifyConnected, spotifyIsFree]);
 
   // Keep Spotify SDK clock locked to actual audio output (eliminates drift & startup delay)
   useEffect(() => {
@@ -1616,7 +1742,14 @@ export default function App() {
             resolve(ok);
           };
 
-          const hls = new Hls({ enableWorker: true });
+          // Cap decoded buffer window in RAM while keeping full original audio bitrate
+          const hls = new Hls({
+            enableWorker: true,
+            maxBufferLength: 20,
+            maxMaxBufferLength: 35,
+            backBufferLength: 10,
+            maxBufferSize: 12 * 1000 * 1000,
+          });
           hlsRef.current = hls;
 
           hls.on(Hls.Events.MANIFEST_PARSED, () => {
@@ -1883,6 +2016,7 @@ export default function App() {
 
   const handleStop = useCallback(() => {
     playRequestIdRef.current += 1;
+    destroyHls();
     if (audioRef.current) {
       audioRef.current.pause();
       audioRef.current.currentTime = 0;
@@ -1901,7 +2035,7 @@ export default function App() {
     setCurrentTime(0);
     playbackOriginRef.current = null;
     setAudioError(null);
-  }, []);
+  }, [destroyHls]);
 
   // Stop music automatically when leaving Hate or Love if it originated there
   useEffect(() => {
@@ -2547,18 +2681,29 @@ export default function App() {
     );
   };
 
-  const renamePlaylist = (playlistId: string, newName: string) => {
+  const updatePlaylist = (
+    playlistId: string,
+    patch: { name?: string; coverUrl?: string | null },
+  ) => {
     const user = authUserRef.current;
     setPlaylists((prev) =>
       prev.map((pl) => {
         if (pl.id !== playlistId) return pl;
-        const updated = { ...pl, name: newName };
+        const nextName =
+          patch.name !== undefined ? patch.name.trim().slice(0, 120) || pl.name : pl.name;
+        const nextCover =
+          patch.coverUrl !== undefined ? patch.coverUrl : (pl.coverUrl ?? null);
+        const updated: Playlist = { ...pl, name: nextName, coverUrl: nextCover };
         if (user?.emailVerified) {
           void syncPlaylistUpsert(user.uid, updated);
         }
         return updated;
       }),
     );
+  };
+
+  const renamePlaylist = (playlistId: string, newName: string) => {
+    updatePlaylist(playlistId, { name: newName });
   };
 
   const deletePlaylist = (playlistId: string) => {
@@ -2647,21 +2792,138 @@ export default function App() {
   };
 
   // Wallpaper handlers
+  const recordRecentWallpaper = useCallback((entry: RecentWallpaperEntry) => {
+    const prev = recentWallpapersRef.current;
+    const deduped = prev.filter((item) => item.id !== entry.id);
+    const next = [entry, ...deduped];
+    const kept = next.slice(0, 5);
+    const evicted = next.slice(5);
+    recentWallpapersRef.current = kept;
+    setRecentWallpapers(kept);
+
+    const evictedBlobIds: string[] = [];
+    for (const old of evicted) {
+      if (old.source === 'custom' && old.customBlobId) {
+        const blobId = old.customBlobId;
+        evictedBlobIds.push(blobId);
+        void deleteWallpaperHistoryBlob(blobId).catch(() => {});
+        const url = historyUrlsRef.current[blobId];
+        if (url) {
+          URL.revokeObjectURL(url);
+          delete historyUrlsRef.current[blobId];
+        }
+      }
+    }
+    if (evictedBlobIds.length > 0) {
+      setHistoryCustomUrls((uPrev) => {
+        const copy = { ...uPrev };
+        for (const blobId of evictedBlobIds) delete copy[blobId];
+        return copy;
+      });
+    }
+  }, []);
+
+  const handleUpdateAppearance = useCallback(
+    (patch: Partial<AppearanceSettings>) => {
+      const prev = appearanceRef.current;
+      const nextSource = patch.wallpaperSource ?? prev.wallpaperSource;
+      const nextPresetId = patch.wallpaperPresetId ?? prev.wallpaperPresetId;
+      setAppearance((current) => ({ ...current, ...patch }));
+
+      const presetChanged =
+        (patch.wallpaperSource === 'preset' || patch.wallpaperPresetId !== undefined) &&
+        nextSource === 'preset' &&
+        Boolean(nextPresetId);
+      if (presetChanged && nextPresetId) {
+        const preset = PRESET_WALLPAPERS.find((w) => w.id === nextPresetId);
+        if (preset) {
+          recordRecentWallpaper({
+            id: `preset:${preset.id}`,
+            source: 'preset',
+            presetId: preset.id,
+            label: langRef.current === 'de' ? preset.nameDe : preset.nameEn,
+            usedAt: new Date().toISOString(),
+          });
+        }
+      }
+    },
+    [recordRecentWallpaper],
+  );
+
   const handleUploadWallpaper = async (file: File) => {
     await saveCustomWallpaperBlob(file);
+    const blobId = `cw-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const thumbBlob = await saveWallpaperHistoryBlob(blobId, file).catch(() => null);
     if (customUrlRef.current) {
       URL.revokeObjectURL(customUrlRef.current);
     }
     const url = URL.createObjectURL(file);
     customUrlRef.current = url;
     setCustomWallpaperUrl(url);
+
+    // Use compact JPEG thumbnail URL for history preview (keeps active wallpaper 100% full-res)
+    if (thumbBlob) {
+      const thumbUrl = URL.createObjectURL(thumbBlob);
+      historyUrlsRef.current[blobId] = thumbUrl;
+      setHistoryCustomUrls((prev) => ({ ...prev, [blobId]: thumbUrl }));
+    }
+
     setAppearance((prev) => ({
       ...prev,
       themeId: 'custom',
       wallpaperSource: 'custom',
       wallpaperCustomName: file.name,
     }));
+    recordRecentWallpaper({
+      id: `custom:${blobId}`,
+      source: 'custom',
+      customBlobId: blobId,
+      label: file.name || (langRef.current === 'de' ? 'Eigenes Bild' : 'Custom image'),
+      usedAt: new Date().toISOString(),
+    });
   };
+
+  const handleSelectRecentWallpaper = useCallback(
+    async (entry: RecentWallpaperEntry) => {
+      if (entry.source === 'preset' && entry.presetId) {
+        const preset = PRESET_WALLPAPERS.find((w) => w.id === entry.presetId);
+        if (!preset) return;
+        setAppearance((prev) => ({
+          ...prev,
+          wallpaperSource: 'preset',
+          wallpaperPresetId: preset.id,
+        }));
+        recordRecentWallpaper({
+          ...entry,
+          label: langRef.current === 'de' ? preset.nameDe : preset.nameEn,
+          usedAt: new Date().toISOString(),
+        });
+        return;
+      }
+      if (entry.source === 'custom' && entry.customBlobId) {
+        const blob = await loadWallpaperHistoryBlob(entry.customBlobId).catch(() => null);
+        if (!blob) return;
+        await saveCustomWallpaperBlob(blob);
+        if (customUrlRef.current) {
+          URL.revokeObjectURL(customUrlRef.current);
+        }
+        const url = URL.createObjectURL(blob);
+        customUrlRef.current = url;
+        setCustomWallpaperUrl(url);
+        setAppearance((prev) => ({
+          ...prev,
+          themeId: 'custom',
+          wallpaperSource: 'custom',
+          wallpaperCustomName: entry.label,
+        }));
+        recordRecentWallpaper({
+          ...entry,
+          usedAt: new Date().toISOString(),
+        });
+      }
+    },
+    [recordRecentWallpaper],
+  );
 
   const handleRemoveCustomWallpaper = async () => {
     await deleteCustomWallpaperBlob();
@@ -2676,6 +2938,16 @@ export default function App() {
       wallpaperPresetId: 'obsidian-waves',
       wallpaperCustomName: null,
     }));
+    const fallback = PRESET_WALLPAPERS.find((w) => w.id === 'obsidian-waves');
+    if (fallback) {
+      recordRecentWallpaper({
+        id: `preset:${fallback.id}`,
+        source: 'preset',
+        presetId: fallback.id,
+        label: langRef.current === 'de' ? fallback.nameDe : fallback.nameEn,
+        usedAt: new Date().toISOString(),
+      });
+    }
   };
 
   const handleResetAppearance = async () => {
@@ -2902,7 +3174,7 @@ export default function App() {
             className="pointer-events-none fixed inset-0 z-0 overflow-hidden"
           >
             <div
-              className="w-full h-full will-change-transform"
+              className="w-full h-full"
               style={{
                 backgroundImage: `url("${activeWallpaperUrl}")`,
                 backgroundSize: appearance.wallpaperSize,
@@ -3169,6 +3441,7 @@ export default function App() {
                   onCreatePlaylist={createPlaylist}
                   onCreatePlaylistAndAdd={createPlaylistAndAdd}
                   onRenamePlaylist={renamePlaylist}
+                  onUpdatePlaylist={updatePlaylist}
                   onDeletePlaylist={deletePlaylist}
                   onRemoveFromPlaylist={removeFromPlaylist}
                   onMoveTrackInPlaylist={moveTrackInPlaylist}
@@ -3189,8 +3462,11 @@ export default function App() {
                   lang={lang}
                   appearance={appearance}
                   customWallpaperUrl={customWallpaperUrl}
+                  recentWallpapers={recentWallpapers}
+                  historyCustomUrls={historyCustomUrls}
                   previewTracks={previewTracks}
-                  onUpdate={(patch) => setAppearance((prev) => ({ ...prev, ...patch }))}
+                  onUpdate={handleUpdateAppearance}
+                  onSelectRecentWallpaper={(entry) => void handleSelectRecentWallpaper(entry)}
                   onUploadWallpaper={handleUploadWallpaper}
                   onRemoveCustomWallpaper={handleRemoveCustomWallpaper}
                   onResetAll={handleResetAppearance}

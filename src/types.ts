@@ -40,6 +40,7 @@ export interface PlatformAccountInfo {
   profileUrl?: string | null;
   configured: boolean;
   oauthConfigured?: boolean;
+  isPremium?: boolean | null;
   detail: string;
   developerInfo?: {
     envVars: string[];
@@ -102,8 +103,18 @@ export interface SearchResponse {
 export interface Playlist {
   id: string;
   name: string;
+  coverUrl?: string | null;
   createdAt: string;
   tracks: TrackItem[];
+}
+
+export interface RecentWallpaperEntry {
+  id: string;
+  source: 'preset' | 'custom';
+  presetId?: string | null;
+  customBlobId?: string | null;
+  label: string;
+  usedAt: string;
 }
 
 export interface AppearanceSettings {

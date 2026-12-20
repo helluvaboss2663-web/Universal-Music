@@ -341,7 +341,8 @@ export function SearchView({
                 </span>
                 {!isOk &&
                   outcome.platform !== 'apple-music' &&
-                  outcome.platform !== 'deezer' && (
+                  outcome.platform !== 'deezer' &&
+                  (outcome.status === 'auth_required' || outcome.status === 'unconfigured') && (
                     <button
                       type="button"
                       onClick={onNavigateAccounts}
@@ -367,6 +368,24 @@ export function SearchView({
           })}
         </section>
       )}
+
+      {/* Compact inline explanation when Spotify blocks search (e.g. Dev Mode / non-Premium / allowlist) */}
+      {response &&
+        filteredOutcomes
+          .filter(
+            (o) =>
+              o.platform === 'spotify' &&
+              o.status !== 'ok' &&
+              Boolean(o.message),
+          )
+          .map((o) => (
+            <div
+              key={`notice-${o.platform}`}
+              className="um-glass um-radius-sm px-3.5 py-2.5 text-xs text-amber-300 border border-amber-500/30 flex items-center justify-between gap-3"
+            >
+              <span>{o.message}</span>
+            </div>
+          ))}
 
       {/* Error Message */}
       {error && (

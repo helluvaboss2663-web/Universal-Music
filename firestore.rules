@@ -96,10 +96,11 @@ service cloud.firestore {
 
     function isValidUserPlaylist(data, userId, playlistId) {
       return data.keys().hasAll(['ownerId', 'playlistId', 'name', 'createdAtIso', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['ownerId', 'playlistId', 'name', 'createdAtIso', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'playlistId', 'name', 'coverUrl', 'createdAtIso', 'createdAt', 'updatedAt'])
         && data.ownerId is string && data.ownerId == userId && isValidId(data.ownerId)
         && data.playlistId is string && data.playlistId == playlistId && isValidId(data.playlistId)
         && data.name is string && data.name.size() >= 1 && data.name.size() <= 120
+        && (!('coverUrl' in data) || data.coverUrl == null || (data.coverUrl is string && data.coverUrl.size() <= 120000))
         && data.createdAtIso is string && data.createdAtIso.size() <= 40
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
@@ -202,7 +203,7 @@ service cloud.firestore {
           && incoming().playlistId == existing().playlistId
           && incoming().createdAt == existing().createdAt
           && incoming().updatedAt == request.time
-          && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'updatedAt']);
+          && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'coverUrl', 'updatedAt']);
         allow delete: if isValidId(userId) && isValidId(playlistId) && isOwner(userId);
 
         match /tracks/{docKey} {
