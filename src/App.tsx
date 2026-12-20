@@ -1,12 +1,12 @@
 import {
   Disc3,
+  Flame,
   Home,
   Library,
   Maximize2,
   Minimize2,
   Menu,
   Palette,
-  Search,
   Settings,
   Video,
   X,
@@ -28,16 +28,36 @@ import type {
   SavedSearchEntry,
   SearchResponse,
   SearchType,
+  SwipeEntry,
+  SwipeVerdict,
+  TrackBehaviorStat,
   TrackItem,
 } from './types';
 import {
   consumeGoogleRedirectResult,
+  loadUserCloudData,
+  registerWithEmail,
+  reloadCurrentUser,
   saveAdminModePreference,
+  sendPasswordReset,
+  sendVerificationEmailToCurrentUser,
+  signInWithEmail,
   signInWithGoogle,
   signOutAccount,
   subscribeAuthState,
   syncAndCheckAdminProfile,
+  syncBehaviorUpsert,
+  syncFavoriteDelete,
+  syncFavoriteUpsert,
+  syncPlaylistDelete,
+  syncPlaylistTrackDelete,
+  syncPlaylistTrackUpsert,
+  syncPlaylistUpsert,
+  syncRecentUpsert,
+  syncSwipeDelete,
+  syncSwipeUpsert,
 } from './lib/firebase';
+import { buildClientDedupKey, buildTasteProfile } from './lib/tasteEngine';
 import { SpotifySdkController, extractSpotifyTrackUri } from './lib/spotifySdk';
 import { YouTubePlayerController, extractYouTubeVideoId } from './lib/youtubePlayer';
 import { getCopy } from './lib/i18n';
@@ -53,6 +73,7 @@ import {
   saveCustomWallpaperBlob,
 } from './lib/wallpaperDb';
 import { AppearanceView } from './components/AppearanceView';
+import { HateOrLoveView } from './components/HateOrLoveView';
 import { HomeView } from './components/HomeView';
 import { LibraryView, type LibraryTab } from './components/LibraryView';
 import { LyricsDrawer } from './components/LyricsDrawer';
@@ -74,9 +95,15 @@ const STORAGE_KEYS = {
   history: 'um_history_v1',
   recentlyPlayed: 'um_recently_played_v1',
   savedSearches: 'um_saved_searches_v1',
+  behaviorStats: 'um_behavior_stats_v1',
+  swipes: 'um_swipes_v1',
   enabledPlatforms: 'um_enabled_platforms_v1',
   onboardingDone: 'um_onboarding_done_v1',
 };
+
+function getScopedStorageKey(baseKey: string, uid: string | null | undefined): string {
+  return uid ? `${baseKey}__uid_${uid}` : baseKey;
+}
 
 const BOOST_OFF_GAIN = 0.42;
 
@@ -207,6 +234,18 @@ export default function App() {
   const [savedSearches, setSavedSearches] = useState<SavedSearchEntry[]>(() =>
     readStorageArray<SavedSearchEntry>(STORAGE_KEYS.savedSearches, isValidSavedSearch),
   );
+  const [behaviorStats, setBehaviorStats] = useState<Record<string, TrackBehaviorStat>>(() =>
+    readStorageObject<Record<string, TrackBehaviorStat>>(STORAGE_KEYS.behaviorStats) as Record<
+      string,
+      TrackBehaviorStat
+    >,
+  );
+  const [swipes, setSwipes] = useState<Record<string, SwipeEntry>>(() =>
+    readStorageObject<Record<string, SwipeEntry>>(STORAGE_KEYS.swipes) as Record<
+      string,
+      SwipeEntry
+    >,
+  );
   const [enabledPlatforms, setEnabledPlatforms] = useState<Record<MusicPlatformId, boolean>>(
     () => ({
       ...DEFAULT_ENABLED_PLATFORMS,
@@ -276,10 +315,18 @@ export default function App() {
   const [adminModeEnabled, setAdminModeEnabled] = useState(false);
   const [authBusy, setAuthBusy] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
+  const [authNotice, setAuthNotice] = useState<string | null>(null);
+  const [cloudSyncing, setCloudSyncing] = useState(false);
+  const activeScopeUidRef = useRef<string | null>(null);
+  const authUserRef = useRef<User | null>(null);
+  const playStartedAtRef = useRef<number>(0);
   const langRef = useRef<Language>(lang);
   useEffect(() => {
     langRef.current = lang;
   }, [lang]);
+  useEffect(() => {
+    authUserRef.current = authUser;
+  }, [authUser]);
 
   // Player state
   const audioRef = useRef<HTMLAudioElement | null>(null);
@@ -435,44 +482,81 @@ export default function App() {
   }, [lang]);
 
   useEffect(() => {
+    const uid = authUser?.uid ?? null;
+    if (activeScopeUidRef.current !== uid) return;
     try {
-      localStorage.setItem(STORAGE_KEYS.favorites, JSON.stringify(favorites));
+      const key = getScopedStorageKey(STORAGE_KEYS.favorites, uid);
+      localStorage.setItem(key, JSON.stringify(favorites));
     } catch {
       // Ignore quota errors
     }
-  }, [favorites]);
+  }, [favorites, authUser?.uid]);
 
   useEffect(() => {
+    const uid = authUser?.uid ?? null;
+    if (activeScopeUidRef.current !== uid) return;
     try {
-      localStorage.setItem(STORAGE_KEYS.playlists, JSON.stringify(playlists));
+      const key = getScopedStorageKey(STORAGE_KEYS.playlists, uid);
+      localStorage.setItem(key, JSON.stringify(playlists));
     } catch {
       // Ignore quota errors
     }
-  }, [playlists]);
+  }, [playlists, authUser?.uid]);
 
   useEffect(() => {
+    const uid = authUser?.uid ?? null;
+    if (activeScopeUidRef.current !== uid) return;
     try {
-      localStorage.setItem(STORAGE_KEYS.history, JSON.stringify(recentSearches));
+      const key = getScopedStorageKey(STORAGE_KEYS.history, uid);
+      localStorage.setItem(key, JSON.stringify(recentSearches));
     } catch {
       // Ignore quota errors
     }
-  }, [recentSearches]);
+  }, [recentSearches, authUser?.uid]);
 
   useEffect(() => {
+    const uid = authUser?.uid ?? null;
+    if (activeScopeUidRef.current !== uid) return;
     try {
-      localStorage.setItem(STORAGE_KEYS.recentlyPlayed, JSON.stringify(recentlyPlayed));
+      const key = getScopedStorageKey(STORAGE_KEYS.recentlyPlayed, uid);
+      localStorage.setItem(key, JSON.stringify(recentlyPlayed));
     } catch {
       // Ignore quota errors
     }
-  }, [recentlyPlayed]);
+  }, [recentlyPlayed, authUser?.uid]);
 
   useEffect(() => {
+    const uid = authUser?.uid ?? null;
+    if (activeScopeUidRef.current !== uid) return;
     try {
-      localStorage.setItem(STORAGE_KEYS.savedSearches, JSON.stringify(savedSearches));
+      const key = getScopedStorageKey(STORAGE_KEYS.savedSearches, uid);
+      localStorage.setItem(key, JSON.stringify(savedSearches));
     } catch {
       // Ignore quota errors
     }
-  }, [savedSearches]);
+  }, [savedSearches, authUser?.uid]);
+
+  useEffect(() => {
+    const uid = authUser?.uid ?? null;
+    if (activeScopeUidRef.current !== uid) return;
+    try {
+      const key = getScopedStorageKey(STORAGE_KEYS.behaviorStats, uid);
+      localStorage.setItem(key, JSON.stringify(behaviorStats));
+    } catch {
+      // Ignore quota errors
+    }
+  }, [behaviorStats, authUser?.uid]);
+
+  useEffect(() => {
+    const uid = authUser?.uid ?? null;
+    if (activeScopeUidRef.current !== uid) return;
+    try {
+      const key = getScopedStorageKey(STORAGE_KEYS.swipes, uid);
+      localStorage.setItem(key, JSON.stringify(swipes));
+    } catch {
+      // Ignore quota errors
+    }
+  }, [swipes, authUser?.uid]);
 
   useEffect(() => {
     try {
@@ -509,13 +593,56 @@ export default function App() {
   // Subscribe to Firebase Auth & check admin rights
   useEffect(() => {
     let active = true;
+    const loadLocalScope = (uid: string | null) => {
+      activeScopeUidRef.current = uid;
+      setFavorites(readStorageArray<TrackItem>(getScopedStorageKey(STORAGE_KEYS.favorites, uid), isValidTrack));
+      setPlaylists(
+        readStorageArray<Playlist>(getScopedStorageKey(STORAGE_KEYS.playlists, uid), isValidPlaylist).map(
+          (pl) => ({ ...pl, tracks: pl.tracks.filter(isValidTrack) }),
+        ),
+      );
+      setRecentSearches(
+        readStorageArray<string>(
+          getScopedStorageKey(STORAGE_KEYS.history, uid),
+          (s): s is string => typeof s === 'string' && s.trim().length > 0,
+        ),
+      );
+      setRecentlyPlayed(
+        readStorageArray<PlayedTrackEntry>(
+          getScopedStorageKey(STORAGE_KEYS.recentlyPlayed, uid),
+          isValidPlayedEntry,
+        ),
+      );
+      setSavedSearches(
+        readStorageArray<SavedSearchEntry>(
+          getScopedStorageKey(STORAGE_KEYS.savedSearches, uid),
+          isValidSavedSearch,
+        ),
+      );
+      setBehaviorStats(
+        readStorageObject<Record<string, TrackBehaviorStat>>(
+          getScopedStorageKey(STORAGE_KEYS.behaviorStats, uid),
+        ) as Record<string, TrackBehaviorStat>,
+      );
+      setSwipes(
+        readStorageObject<Record<string, SwipeEntry>>(
+          getScopedStorageKey(STORAGE_KEYS.swipes, uid),
+        ) as Record<string, SwipeEntry>,
+      );
+    };
+
     const unsubscribe = subscribeAuthState((user) => {
       if (!active) return;
+      const nextUid = user?.uid ?? null;
+      if (activeScopeUidRef.current !== nextUid) {
+        loadLocalScope(nextUid);
+      }
       setAuthUser(user);
       setAuthError(null);
       if (!user) {
         setIsAdmin(false);
         setAdminModeEnabled(false);
+        setCloudSyncing(false);
         setAuthReady(true);
         return;
       }
@@ -541,6 +668,71 @@ export default function App() {
           if (!active) return;
           setIsAdmin(verifiedServerAdmin);
           setAdminModeEnabled(verifiedServerAdmin && profile.adminModeEnabled);
+
+          if (user.emailVerified) {
+            setCloudSyncing(true);
+            try {
+              const cloud = await loadUserCloudData(user.uid);
+              if (active && cloud && activeScopeUidRef.current === user.uid) {
+                setFavorites((prev) => {
+                  const map = new Map<string, TrackItem>();
+                  for (const tr of [...cloud.favorites, ...prev]) map.set(tr.id, tr);
+                  return Array.from(map.values()).slice(0, 100);
+                });
+                setRecentlyPlayed((prev) => {
+                  const map = new Map<string, PlayedTrackEntry>();
+                  for (const e of [...cloud.recentlyPlayed, ...prev]) {
+                    const existing = map.get(e.track.id);
+                    if (!existing || e.playedAt > existing.playedAt) map.set(e.track.id, e);
+                  }
+                  return Array.from(map.values())
+                    .sort((a, b) => b.playedAt.localeCompare(a.playedAt))
+                    .slice(0, 50);
+                });
+                setPlaylists((prev) => {
+                  const map = new Map<string, Playlist>();
+                  for (const pl of [...prev, ...cloud.playlists]) {
+                    const existing = map.get(pl.id);
+                    if (!existing) {
+                      map.set(pl.id, pl);
+                    } else {
+                      const trackMap = new Map<string, TrackItem>();
+                      for (const tr of [...existing.tracks, ...pl.tracks]) trackMap.set(tr.id, tr);
+                      map.set(pl.id, { ...pl, tracks: Array.from(trackMap.values()) });
+                    }
+                  }
+                  return Array.from(map.values());
+                });
+                setBehaviorStats((prev) => {
+                  const next = { ...prev };
+                  for (const [k, cStat] of Object.entries(cloud.behaviorStats)) {
+                    const lStat = next[k];
+                    if (!lStat) {
+                      next[k] = cStat;
+                    } else {
+                      next[k] = {
+                        ...lStat,
+                        playCount: Math.max(lStat.playCount, cStat.playCount),
+                        totalListenMs: Math.max(lStat.totalListenMs, cStat.totalListenMs),
+                        skipCount: Math.max(lStat.skipCount, cStat.skipCount),
+                        repeatCount: Math.max(lStat.repeatCount, cStat.repeatCount),
+                        lastPlayedAt:
+                          cStat.lastPlayedAt > lStat.lastPlayedAt
+                            ? cStat.lastPlayedAt
+                            : lStat.lastPlayedAt,
+                      };
+                    }
+                  }
+                  return next;
+                });
+                setSwipes((prev) => ({ ...prev, ...cloud.swipes }));
+              }
+            } catch {
+              // Keep local UID cache if Firestore sync temporarily fails
+            } finally {
+              if (active) setCloudSyncing(false);
+            }
+          }
         } catch (err) {
           if (!active) return;
           setIsAdmin(false);
@@ -652,9 +844,167 @@ export default function App() {
     }
   }, [lang]);
 
+  const formatEmailAuthError = useCallback(
+    (err: unknown): string => {
+      const code =
+        typeof err === 'object' && err !== null && 'code' in err
+          ? String((err as { code?: unknown }).code || '')
+          : '';
+      if (code.includes('operation-not-allowed')) {
+        return lang === 'de'
+          ? 'E-Mail/Passwort-Anmeldung ist in Firebase Auth noch deaktiviert. Bitte aktiviere sie in der Firebase Console unter Authentication → Sign-in method → Email/Password.'
+          : 'Email/Password sign-in is disabled in Firebase Auth. Enable it under Authentication → Sign-in method → Email/Password.';
+      }
+      if (code.includes('invalid-credential') || code.includes('wrong-password') || code.includes('user-not-found')) {
+        return lang === 'de'
+          ? 'E-Mail oder Passwort ist nicht korrekt.'
+          : 'Incorrect email or password.';
+      }
+      if (code.includes('email-already-in-use')) {
+        return lang === 'de'
+          ? 'Für diese E-Mail-Adresse existiert bereits ein Konto. Bitte melde dich an.'
+          : 'An account already exists with this email. Please sign in.';
+      }
+      if (code.includes('weak-password')) {
+        return lang === 'de'
+          ? 'Das Passwort muss mindestens 6 Zeichen lang sein.'
+          : 'Password must be at least 6 characters long.';
+      }
+      if (code.includes('invalid-email')) {
+        return lang === 'de' ? 'Bitte gib eine gültige E-Mail-Adresse ein.' : 'Please enter a valid email address.';
+      }
+      if (code.includes('too-many-requests')) {
+        return lang === 'de'
+          ? 'Zu viele Versuche. Bitte warte kurz und versuche es erneut.'
+          : 'Too many attempts. Please wait a moment and try again.';
+      }
+      return lang === 'de'
+        ? `Anmeldung fehlgeschlagen${code ? ` (${code})` : ''}.`
+        : `Sign-in failed${code ? ` (${code})` : ''}.`;
+    },
+    [lang],
+  );
+
+  const handleEmailSignIn = useCallback(
+    async (email: string, password: string) => {
+      setAuthBusy(true);
+      setAuthError(null);
+      setAuthNotice(null);
+      try {
+        await signInWithEmail(email, password);
+      } catch (err) {
+        setAuthError(formatEmailAuthError(err));
+      } finally {
+        setAuthBusy(false);
+      }
+    },
+    [formatEmailAuthError],
+  );
+
+  const handleEmailRegister = useCallback(
+    async (email: string, password: string, displayName: string) => {
+      setAuthBusy(true);
+      setAuthError(null);
+      setAuthNotice(null);
+      try {
+        await registerWithEmail(email, password, displayName);
+        setAuthNotice(
+          lang === 'de'
+            ? 'Konto erstellt! Wir haben dir einen Bestätigungslink per E-Mail geschickt.'
+            : 'Account created! We sent a verification link to your email.',
+        );
+      } catch (err) {
+        setAuthError(formatEmailAuthError(err));
+      } finally {
+        setAuthBusy(false);
+      }
+    },
+    [formatEmailAuthError, lang],
+  );
+
+  const handlePasswordReset = useCallback(
+    async (email: string) => {
+      setAuthBusy(true);
+      setAuthError(null);
+      setAuthNotice(null);
+      try {
+        await sendPasswordReset(email);
+        setAuthNotice(
+          lang === 'de'
+            ? 'Falls ein Konto existiert, wurde ein Link zum Zurücksetzen gesendet.'
+            : 'If an account exists, a password reset link has been sent.',
+        );
+      } catch (err) {
+        setAuthError(formatEmailAuthError(err));
+      } finally {
+        setAuthBusy(false);
+      }
+    },
+    [formatEmailAuthError, lang],
+  );
+
+  const handleResendVerification = useCallback(async () => {
+    setAuthBusy(true);
+    setAuthError(null);
+    setAuthNotice(null);
+    try {
+      await sendVerificationEmailToCurrentUser();
+      setAuthNotice(
+        lang === 'de'
+          ? 'Bestätigungslink erneut gesendet. Bitte prüfe dein Postfach.'
+          : 'Verification email resent. Please check your inbox.',
+      );
+    } catch (err) {
+      setAuthError(formatEmailAuthError(err));
+    } finally {
+      setAuthBusy(false);
+    }
+  }, [formatEmailAuthError, lang]);
+
+  const handleRefreshVerification = useCallback(async () => {
+    setAuthBusy(true);
+    setAuthError(null);
+    setAuthNotice(null);
+    try {
+      const updated = await reloadCurrentUser();
+      if (updated?.emailVerified) {
+        setAuthUser(updated);
+        setAuthNotice(
+          lang === 'de'
+            ? 'E-Mail bestätigt! Cloud-Sync ist jetzt aktiv.'
+            : 'Email verified! Cloud sync is now active.',
+        );
+        const cloud = await loadUserCloudData(updated.uid);
+        if (cloud && activeScopeUidRef.current === updated.uid) {
+          setFavorites((prev) => {
+            const map = new Map<string, TrackItem>();
+            for (const tr of [...cloud.favorites, ...prev]) map.set(tr.id, tr);
+            return Array.from(map.values()).slice(0, 100);
+          });
+          setSwipes((prev) => ({ ...prev, ...cloud.swipes }));
+        }
+      } else {
+        setAuthNotice(
+          lang === 'de'
+            ? 'Noch nicht bestätigt. Bitte klicke zuerst auf den Link in deiner E-Mail.'
+            : 'Not verified yet. Please click the link in your email first.',
+        );
+      }
+    } catch {
+      setAuthError(
+        lang === 'de'
+          ? 'Status konnte nicht geprüft werden.'
+          : 'Could not refresh verification status.',
+      );
+    } finally {
+      setAuthBusy(false);
+    }
+  }, [lang]);
+
   const handleGoogleSignOut = useCallback(async () => {
     setAuthBusy(true);
     setAuthError(null);
+    setAuthNotice(null);
     try {
       await signOutAccount();
       setIsAdmin(false);
@@ -917,18 +1267,93 @@ export default function App() {
   }, [audio.volume, audio.muted, audio.boostPlus, spotifySdkReady]);
 
   const recordPlayedTrack = useCallback((track: TrackItem) => {
+    const nowIso = new Date().toISOString();
     const entry: PlayedTrackEntry = {
       track,
-      playedAt: new Date().toISOString(),
+      playedAt: nowIso,
     };
+    playStartedAtRef.current = performance.now();
     setRecentlyPlayed((prev) =>
       [entry, ...prev.filter((item) => item.track.id !== track.id)].slice(0, 50),
     );
+    setBehaviorStats((prev) => {
+      const existing = prev[track.id];
+      const nextStat: TrackBehaviorStat = {
+        track,
+        playCount: (existing?.playCount ?? 0) + 1,
+        totalListenMs: existing?.totalListenMs ?? 0,
+        skipCount: existing?.skipCount ?? 0,
+        repeatCount: existing ? existing.repeatCount + 1 : 0,
+        lastPlayedAt: nowIso,
+        lastSkippedAt: existing?.lastSkippedAt ?? null,
+      };
+      const user = authUserRef.current;
+      if (user?.emailVerified) {
+        void syncBehaviorUpsert(user.uid, nextStat);
+      }
+      return { ...prev, [track.id]: nextStat };
+    });
+    const user = authUserRef.current;
+    if (user?.emailVerified) {
+      void syncRecentUpsert(user.uid, entry);
+    }
+  }, []);
+
+  const recordTrackSkip = useCallback((track: TrackItem | null | undefined, elapsedMs: number) => {
+    if (!track || elapsedMs < 500 || elapsedMs >= 10_000) return;
+    const nowIso = new Date().toISOString();
+    setBehaviorStats((prev) => {
+      const existing = prev[track.id];
+      const nextStat: TrackBehaviorStat = {
+        track,
+        playCount: existing?.playCount ?? 1,
+        totalListenMs: (existing?.totalListenMs ?? 0) + Math.round(elapsedMs),
+        skipCount: (existing?.skipCount ?? 0) + 1,
+        repeatCount: existing?.repeatCount ?? 0,
+        lastPlayedAt: existing?.lastPlayedAt ?? nowIso,
+        lastSkippedAt: nowIso,
+      };
+      const user = authUserRef.current;
+      if (user?.emailVerified) {
+        void syncBehaviorUpsert(user.uid, nextStat);
+      }
+      return { ...prev, [track.id]: nextStat };
+    });
+  }, []);
+
+  const recordTrackRepeat = useCallback((track: TrackItem | null | undefined) => {
+    if (!track) return;
+    const nowIso = new Date().toISOString();
+    playStartedAtRef.current = performance.now();
+    setBehaviorStats((prev) => {
+      const existing = prev[track.id];
+      const nextStat: TrackBehaviorStat = {
+        track,
+        playCount: (existing?.playCount ?? 0) + 1,
+        totalListenMs: existing?.totalListenMs ?? 0,
+        skipCount: existing?.skipCount ?? 0,
+        repeatCount: (existing?.repeatCount ?? 0) + 1,
+        lastPlayedAt: nowIso,
+        lastSkippedAt: existing?.lastSkippedAt ?? null,
+      };
+      const user = authUserRef.current;
+      if (user?.emailVerified) {
+        void syncBehaviorUpsert(user.uid, nextStat);
+      }
+      return { ...prev, [track.id]: nextStat };
+    });
   }, []);
 
   // Play track directly inside the app (Spotify Web Playback SDK full stream or automatic official preview)
   const playTrack = useCallback(
     async (track: TrackItem, trackQueue?: TrackItem[]) => {
+      if (currentTrackRef.current && currentTrackRef.current.id !== track.id) {
+        const elapsedMs =
+          playStartedAtRef.current > 0
+            ? performance.now() - playStartedAtRef.current
+            : 0;
+        recordTrackSkip(currentTrackRef.current, elapsedMs);
+      }
       if (trackQueue && trackQueue.length > 0) {
         setQueue(trackQueue);
         setAutoSuggestedIds([]);
@@ -1283,6 +1708,7 @@ export default function App() {
       lang,
       playbackMode,
       recordPlayedTrack,
+      recordTrackSkip,
       spotifyConnected,
       t.player.audioError,
       t.player.youtubeEmbedBlocked,
@@ -1411,6 +1837,9 @@ export default function App() {
 
   const restartCurrentTrack = useCallback(() => {
     const mode = playbackModeRef.current;
+    if (currentTrackRef.current) {
+      recordTrackRepeat(currentTrackRef.current);
+    }
     setCurrentTime(0);
     setAudioError(null);
     if (mode === 'spotify-sdk' && sdkRef.current) {
@@ -1445,7 +1874,7 @@ export default function App() {
     if (currentTrackRef.current) {
       void playTrack(currentTrackRef.current);
     }
-  }, [playTrack, t.player.audioError]);
+  }, [playTrack, recordTrackRepeat, t.player.audioError]);
 
   const autoQueueEnabled = audio.autoQueueRecommendations !== false;
   const autoSuggestedSet = useMemo(() => new Set(autoSuggestedIds), [autoSuggestedIds]);
@@ -1457,59 +1886,71 @@ export default function App() {
     }) => Promise<void>
   >(async () => {});
 
-  const playNext = useCallback(() => {
-    if (playableIndices.length === 0) {
-      if (autoQueueEnabled) {
-        void fetchAndMixRef.current({
-          replaceAutoSuggested: false,
-          count: 6,
-          autoPlayFirst: true,
-        });
+  const playNext = useCallback(
+    (naturalEnd = false) => {
+      if (!naturalEnd && currentTrackRef.current) {
+        const elapsedMs =
+          playStartedAtRef.current > 0
+            ? performance.now() - playStartedAtRef.current
+            : 0;
+        recordTrackSkip(currentTrackRef.current, elapsedMs);
       }
-      return;
-    }
 
-    const upcomingIndices = playableIndices.filter((idx) => idx > currentQueueIndex);
-
-    if (upcomingIndices.length === 0) {
-      if (autoQueueEnabled && repeatMode !== 'all') {
-        void fetchAndMixRef.current({
-          replaceAutoSuggested: false,
-          count: 6,
-          autoPlayFirst: true,
-        });
+      if (playableIndices.length === 0) {
+        if (autoQueueEnabled) {
+          void fetchAndMixRef.current({
+            replaceAutoSuggested: false,
+            count: 6,
+            autoPlayFirst: true,
+          });
+        }
         return;
       }
-    }
 
-    let nextIdx: number;
-    if (shuffleEnabled && playableIndices.length > 1) {
-      const candidates =
-        upcomingIndices.length > 0
-          ? upcomingIndices
-          : playableIndices.filter((idx) => idx !== currentQueueIndex);
-      nextIdx = candidates[Math.floor(Math.random() * candidates.length)] ?? playableIndices[0];
-    } else {
-      nextIdx = upcomingIndices[0] ?? playableIndices[0];
-    }
+      const upcomingIndices = playableIndices.filter((idx) => idx > currentQueueIndex);
 
-    const target = queue[nextIdx];
-    if (!target) return;
-    if (target.id === currentTrackRef.current?.id) {
-      restartCurrentTrack();
-    } else {
-      void playTrack(target);
-    }
-  }, [
-    autoQueueEnabled,
-    currentQueueIndex,
-    playTrack,
-    playableIndices,
-    queue,
-    repeatMode,
-    restartCurrentTrack,
-    shuffleEnabled,
-  ]);
+      if (upcomingIndices.length === 0) {
+        if (autoQueueEnabled && repeatMode !== 'all') {
+          void fetchAndMixRef.current({
+            replaceAutoSuggested: false,
+            count: 6,
+            autoPlayFirst: true,
+          });
+          return;
+        }
+      }
+
+      let nextIdx: number;
+      if (shuffleEnabled && playableIndices.length > 1) {
+        const candidates =
+          upcomingIndices.length > 0
+            ? upcomingIndices
+            : playableIndices.filter((idx) => idx !== currentQueueIndex);
+        nextIdx = candidates[Math.floor(Math.random() * candidates.length)] ?? playableIndices[0];
+      } else {
+        nextIdx = upcomingIndices[0] ?? playableIndices[0];
+      }
+
+      const target = queue[nextIdx];
+      if (!target) return;
+      if (target.id === currentTrackRef.current?.id) {
+        restartCurrentTrack();
+      } else {
+        void playTrack(target);
+      }
+    },
+    [
+      autoQueueEnabled,
+      currentQueueIndex,
+      playTrack,
+      playableIndices,
+      queue,
+      recordTrackSkip,
+      repeatMode,
+      restartCurrentTrack,
+      shuffleEnabled,
+    ],
+  );
 
   const playPrev = useCallback(() => {
     if (playableIndices.length === 0) return;
@@ -1535,7 +1976,7 @@ export default function App() {
       if (playableIndices.length === 1) {
         restartCurrentTrack();
       } else if (playableIndices.length > 1) {
-        playNext();
+        playNext(true);
       } else {
         setIsPlaying(false);
       }
@@ -1547,7 +1988,7 @@ export default function App() {
 
     if (autoQueueEnabled) {
       if (hasSequentialNext) {
-        playNext();
+        playNext(true);
         return;
       }
       // Queue finished: fetch fresh taste-matched songs and immediately play the next track
@@ -1561,11 +2002,11 @@ export default function App() {
 
     if (audio.autoPlayNext && playableIndices.length > 0) {
       if (shuffleEnabled && playableIndices.length > 1) {
-        playNext();
+        playNext(true);
         return;
       }
       if (hasSequentialNext) {
-        playNext();
+        playNext(true);
         return;
       }
     }
@@ -1593,16 +2034,19 @@ export default function App() {
     }));
   }, [autoSuggestedSet, currentQueueIndex, queue]);
 
-  const buildClientDedupKey = useCallback((title: string, artist: string) => {
-    const clean = (s: string) =>
-      s
-        .toLowerCase()
-        .replace(/\(.*?\)|\[.*?\]/g, ' ')
-        .replace(/[^a-z0-9äöüß]+/gi, ' ')
-        .trim();
-    const primaryArtist = artist.split(/\s*(?:,|&|feat\.|ft\.)\s*/i)[0] || artist;
-    return `${clean(title)}::${clean(primaryArtist)}`;
-  }, []);
+  const tasteProfile = useMemo(
+    () =>
+      buildTasteProfile({
+        favorites,
+        recentlyPlayed,
+        playlists,
+        behaviorStats,
+        swipes,
+        currentTrack,
+        excludeSwiped: true,
+      }),
+    [behaviorStats, currentTrack, favorites, playlists, recentlyPlayed, swipes],
+  );
 
   const fetchAndMixPersonalizedSongs = useCallback(
     async (options?: {
@@ -1616,59 +2060,21 @@ export default function App() {
       suppressedAutoFillTrackRef.current = null;
 
       try {
-        const seeds: Array<{
-          title: string;
-          artist: string;
-          album?: string;
-          platform?: TrackItem['platform'];
-          weight: number;
-        }> = [];
-
-        if (currentTrackRef.current) {
-          seeds.push({
-            title: currentTrackRef.current.title,
-            artist: currentTrackRef.current.artist,
-            album: currentTrackRef.current.album,
-            platform: currentTrackRef.current.platform,
-            weight: 5,
-          });
-        }
-
-        for (const fav of favorites.slice(0, 15)) {
-          seeds.push({
-            title: fav.title,
-            artist: fav.artist,
-            album: fav.album,
-            platform: fav.platform,
-            weight: 4,
-          });
-        }
-
-        recentlyPlayed.slice(0, 15).forEach((entry, idx) => {
-          seeds.push({
-            title: entry.track.title,
-            artist: entry.track.artist,
-            album: entry.track.album,
-            platform: entry.track.platform,
-            weight: idx < 7 ? 3 : 2,
-          });
+        const replaceAuto = Boolean(options?.replaceAutoSuggested);
+        const profile = buildTasteProfile({
+          favorites,
+          recentlyPlayed,
+          playlists,
+          behaviorStats,
+          swipes,
+          currentTrack: currentTrackRef.current,
+          excludeSwiped: false,
         });
 
-        for (const pl of playlists) {
-          for (const tr of pl.tracks.slice(0, 8)) {
-            seeds.push({
-              title: tr.title,
-              artist: tr.artist,
-              album: tr.album,
-              platform: tr.platform,
-              weight: 3,
-            });
-          }
-          if (seeds.length >= 55) break;
-        }
-
-        const replaceAuto = Boolean(options?.replaceAutoSuggested);
-        const excludeSet = new Set<string>(recentMixKeysRef.current);
+        const excludeSet = new Set<string>([
+          ...recentMixKeysRef.current,
+          ...profile.excludeKeys,
+        ]);
         if (currentTrackRef.current) {
           excludeSet.add(currentTrackRef.current.id.toLowerCase());
           excludeSet.add(
@@ -1696,9 +2102,10 @@ export default function App() {
           headers: { 'Content-Type': 'application/json' },
           credentials: 'include',
           body: JSON.stringify({
-            seeds: seeds.slice(0, 55),
+            seeds: profile.seeds.slice(0, 60),
+            negativeArtists: profile.negativeArtists.slice(0, 30),
             recentSearches: recentSearches.slice(0, 8),
-            excludeKeys: Array.from(excludeSet).slice(0, 180),
+            excludeKeys: Array.from(excludeSet).slice(0, 220),
             platforms: activePlatformIds,
             country: audio.country,
             count: options?.count ?? 8,
@@ -1755,7 +2162,7 @@ export default function App() {
       activePlatformIds,
       audio.country,
       autoSuggestedSet,
-      buildClientDedupKey,
+      behaviorStats,
       currentQueueIndex,
       favorites,
       playTrack,
@@ -1763,6 +2170,7 @@ export default function App() {
       queue,
       recentSearches,
       recentlyPlayed,
+      swipes,
     ],
   );
   fetchAndMixRef.current = fetchAndMixPersonalizedSongs;
@@ -1911,21 +2319,64 @@ export default function App() {
       navigator.mediaSession.setActionHandler('play', () => togglePlay());
       navigator.mediaSession.setActionHandler('pause', () => togglePlay());
       navigator.mediaSession.setActionHandler('stop', () => handleStop());
-      navigator.mediaSession.setActionHandler('nexttrack', () => playNext());
+      navigator.mediaSession.setActionHandler('nexttrack', () => playNext(false));
       navigator.mediaSession.setActionHandler('previoustrack', () => playPrev());
     } catch {
       // Ignore browsers that partially implement mediaSession
     }
   }, [currentTrack, handleStop, playNext, playPrev, togglePlay]);
 
-  // Favorites & Playlists mutations
+  // Favorites, Playlists & Hate or Love Swipe mutations (with Firestore sync for verified accounts)
   const toggleFavorite = (track: TrackItem) => {
+    const user = authUserRef.current;
     setFavorites((prev) => {
       const exists = prev.some((item) => item.id === track.id);
+      if (user?.emailVerified) {
+        if (exists) void syncFavoriteDelete(user.uid, track.id);
+        else void syncFavoriteUpsert(user.uid, track);
+      }
       if (exists) return prev.filter((item) => item.id !== track.id);
       return [track, ...prev];
     });
   };
+
+  const handleSwipe = useCallback(
+    (track: TrackItem, verdict: SwipeVerdict) => {
+      const entry: SwipeEntry = {
+        track,
+        verdict,
+        swipedAt: new Date().toISOString(),
+      };
+      setSwipes((prev) => ({ ...prev, [track.id]: entry }));
+      const user = authUserRef.current;
+      if (user?.emailVerified) {
+        void syncSwipeUpsert(user.uid, entry);
+      }
+      if (verdict === 'love') {
+        setFavorites((prev) => {
+          if (prev.some((item) => item.id === track.id)) return prev;
+          if (user?.emailVerified) {
+            void syncFavoriteUpsert(user.uid, track);
+          }
+          return [track, ...prev];
+        });
+      }
+    },
+    [],
+  );
+
+  const handleUndoSwipe = useCallback((trackId: string) => {
+    setSwipes((prev) => {
+      if (!prev[trackId]) return prev;
+      const next = { ...prev };
+      delete next[trackId];
+      return next;
+    });
+    const user = authUserRef.current;
+    if (user?.emailVerified) {
+      void syncSwipeDelete(user.uid, trackId);
+    }
+  }, []);
 
   const createPlaylist = (name: string): string => {
     const id = `pl-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
@@ -1936,6 +2387,10 @@ export default function App() {
       tracks: [],
     };
     setPlaylists((prev) => [newPl, ...prev]);
+    const user = authUserRef.current;
+    if (user?.emailVerified) {
+      void syncPlaylistUpsert(user.uid, newPl);
+    }
     showToast(
       lang === 'de' ? `Playlist „${name}“ erstellt` : `Created playlist “${name}”`,
     );
@@ -1951,6 +2406,10 @@ export default function App() {
       tracks: [track],
     };
     setPlaylists((prev) => [newPl, ...prev]);
+    const user = authUserRef.current;
+    if (user?.emailVerified) {
+      void syncPlaylistTrackUpsert(user.uid, newPl, track);
+    }
     showToast(
       lang === 'de'
         ? `„${track.title}“ zu neuer Playlist „${name}“ hinzugefügt`
@@ -1959,18 +2418,31 @@ export default function App() {
   };
 
   const renamePlaylist = (playlistId: string, newName: string) => {
+    const user = authUserRef.current;
     setPlaylists((prev) =>
-      prev.map((pl) => (pl.id === playlistId ? { ...pl, name: newName } : pl)),
+      prev.map((pl) => {
+        if (pl.id !== playlistId) return pl;
+        const updated = { ...pl, name: newName };
+        if (user?.emailVerified) {
+          void syncPlaylistUpsert(user.uid, updated);
+        }
+        return updated;
+      }),
     );
   };
 
   const deletePlaylist = (playlistId: string) => {
     setPlaylists((prev) => prev.filter((pl) => pl.id !== playlistId));
+    const user = authUserRef.current;
+    if (user?.emailVerified) {
+      void syncPlaylistDelete(user.uid, playlistId);
+    }
   };
 
   const addToPlaylist = (playlistId: string, track: TrackItem) => {
     let addedToName: string | null = null;
     let alreadyThere = false;
+    const user = authUserRef.current;
     setPlaylists((prev) =>
       prev.map((pl) => {
         if (pl.id !== playlistId) return pl;
@@ -1979,7 +2451,11 @@ export default function App() {
           return pl;
         }
         addedToName = pl.name;
-        return { ...pl, tracks: [...pl.tracks, track] };
+        const updated = { ...pl, tracks: [...pl.tracks, track] };
+        if (user?.emailVerified) {
+          void syncPlaylistTrackUpsert(user.uid, updated, track);
+        }
+        return updated;
       }),
     );
     if (addedToName) {
@@ -2005,6 +2481,10 @@ export default function App() {
           : pl,
       ),
     );
+    const user = authUserRef.current;
+    if (user?.emailVerified) {
+      void syncPlaylistTrackDelete(user.uid, playlistId, trackId);
+    }
   };
 
   const moveTrackInPlaylist = (
@@ -2154,6 +2634,8 @@ export default function App() {
     setRecentSearches([]);
     setRecentlyPlayed([]);
     setSavedSearches([]);
+    setBehaviorStats({});
+    setSwipes({});
   };
 
   // Resolve active wallpaper URL
@@ -2171,7 +2653,7 @@ export default function App() {
 
   const navItems: Array<{ id: NavPage; label: string; icon: typeof Home }> = [
     { id: 'home', label: t.nav.home, icon: Home },
-    { id: 'search', label: t.nav.search, icon: Search },
+    { id: 'hate-or-love', label: t.nav.hateOrLove, icon: Flame },
     { id: 'library', label: t.nav.library, icon: Library },
     { id: 'appearance', label: t.nav.appearance, icon: Palette },
     { id: 'settings', label: t.nav.settings, icon: Settings },
@@ -2470,6 +2952,25 @@ export default function App() {
                 />
               )}
 
+              {page === 'hate-or-love' && (
+                <HateOrLoveView
+                  lang={lang}
+                  country={audio.country}
+                  activePlatformIds={activePlatformIds}
+                  recentSearches={recentSearches}
+                  tasteSeeds={tasteProfile.seeds}
+                  negativeArtists={tasteProfile.negativeArtists}
+                  baseExcludeKeys={tasteProfile.excludeKeys}
+                  tasteSummary={tasteProfile.summary}
+                  swipes={swipes}
+                  currentTrackId={currentTrack?.id ?? null}
+                  isPlaying={isPlaying}
+                  onSwipe={handleSwipe}
+                  onUndoSwipe={handleUndoSwipe}
+                  onPlayTrack={(tr, qList) => playTrack(tr, qList)}
+                />
+              )}
+
               {page === 'search' && (
                 <SearchView
                   lang={lang}
@@ -2560,6 +3061,8 @@ export default function App() {
                   authReady={authReady}
                   authBusy={authBusy}
                   authError={authError}
+                  authNotice={authNotice}
+                  cloudSyncing={cloudSyncing}
                   isAdmin={isAdmin}
                   adminModeEnabled={adminModeEnabled}
                   pwa={pwa}
@@ -2569,6 +3072,15 @@ export default function App() {
                   onTogglePlatform={toggleEnabledPlatform}
                   onRefreshAccounts={() => void refreshAccounts()}
                   onGoogleSignIn={() => void handleGoogleSignIn()}
+                  onEmailSignIn={(email, password) =>
+                    void handleEmailSignIn(email, password)
+                  }
+                  onEmailRegister={(email, password, displayName) =>
+                    void handleEmailRegister(email, password, displayName)
+                  }
+                  onPasswordReset={(email) => void handlePasswordReset(email)}
+                  onResendVerification={() => void handleResendVerification()}
+                  onRefreshVerification={() => void handleRefreshVerification()}
                   onGoogleSignOut={() => void handleGoogleSignOut()}
                   onToggleAdminMode={() => void handleToggleAdminMode()}
                   onExportBackup={handleExportBackup}
@@ -2720,7 +3232,7 @@ export default function App() {
           onToggleShuffle={toggleShuffle}
           onCycleRepeat={cycleRepeatMode}
           onPrev={playPrev}
-          onNext={playNext}
+          onNext={() => playNext(false)}
           onSeek={handleSeek}
           onVolumeChange={(val) =>
             setAudio((prev) => ({ ...prev, volume: val, muted: val === 0 }))

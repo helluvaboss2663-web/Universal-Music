@@ -46,7 +46,8 @@ import {
   type SearchType,
   type TasteSeed,
 } from './server/musicServices.ts';
-import { fetchTrackLyrics } from './server/lyricsService.ts';
+import { fetchTrackLyrics, type LyricLine } from './server/lyricsService.ts';
+import { analyzeLyricsSyncWithAI } from './server/aiLyricsSync.ts';
 
 dotenv.config();
 
@@ -1311,6 +1312,84 @@ app.get('/api/lyrics', async (req, res) => {
   }
 });
 
+// 8b. AI-assisted live lyrics verification & sync calibration (server-side Gemini)
+app.post('/api/lyrics/ai-sync', async (req, res) => {
+  const body = (req.body ?? {}) as {
+    title?: unknown;
+    artist?: unknown;
+    album?: unknown;
+    durationMs?: unknown;
+    previewUrl?: unknown;
+    currentCandidateId?: unknown;
+    currentLines?: unknown;
+    currentTimeSec?: unknown;
+    currentOffsetMs?: unknown;
+  };
+
+  const title = typeof body.title === 'string' ? body.title.trim().slice(0, 180) : '';
+  const artist = typeof body.artist === 'string' ? body.artist.trim().slice(0, 180) : '';
+  const album =
+    typeof body.album === 'string' && body.album.trim()
+      ? body.album.trim().slice(0, 180)
+      : undefined;
+  const durationMs =
+    typeof body.durationMs === 'number' && Number.isFinite(body.durationMs) && body.durationMs > 0
+      ? body.durationMs
+      : undefined;
+  const previewUrl =
+    typeof body.previewUrl === 'string' && body.previewUrl.startsWith('https://')
+      ? body.previewUrl.trim()
+      : null;
+  const currentCandidateId =
+    typeof body.currentCandidateId === 'number' && Number.isFinite(body.currentCandidateId)
+      ? Math.round(body.currentCandidateId)
+      : undefined;
+  const currentTimeSec =
+    typeof body.currentTimeSec === 'number' && Number.isFinite(body.currentTimeSec)
+      ? body.currentTimeSec
+      : undefined;
+  const currentOffsetMs =
+    typeof body.currentOffsetMs === 'number' && Number.isFinite(body.currentOffsetMs)
+      ? body.currentOffsetMs
+      : 0;
+
+  if (!title || !artist) {
+    res.status(400).json({ error: 'Titel und Künstler erforderlich.' });
+    return;
+  }
+
+  const currentLines: LyricLine[] = Array.isArray(body.currentLines)
+    ? body.currentLines
+        .filter((l): l is LyricLine => Boolean(l && typeof l === 'object' && typeof (l as LyricLine).text === 'string'))
+        .slice(0, 120)
+        .map((l) => ({
+          text: l.text.slice(0, 220),
+          startMs: typeof l.startMs === 'number' && Number.isFinite(l.startMs) ? l.startMs : null,
+          endMs: typeof l.endMs === 'number' && Number.isFinite(l.endMs) ? l.endMs : null,
+        }))
+    : [];
+
+  try {
+    const result = await analyzeLyricsSyncWithAI({
+      title,
+      artist,
+      album,
+      durationMs,
+      previewUrl,
+      currentCandidateId,
+      currentLines,
+      currentTimeSec,
+      currentOffsetMs,
+    });
+    res.json(result);
+  } catch (err) {
+    const msg =
+      err instanceof Error ? err.message : 'KI-Sync konnte nicht ausgeführt werden.';
+    const isMissingKey = msg.includes('GEMINI_API_KEY');
+    res.status(isMissingKey ? 503 : 500).json({ error: msg });
+  }
+});
+
 // 9. Personalized queue recommendations based on the user's listening profile
 app.post('/api/queue/recommendations', async (req, res) => {
   try {
@@ -1318,6 +1397,7 @@ app.post('/api/queue/recommendations', async (req, res) => {
       seeds?: unknown;
       recentSearches?: unknown;
       excludeKeys?: unknown;
+      negativeArtists?: unknown;
       platforms?: unknown;
       country?: unknown;
       count?: unknown;
@@ -1337,7 +1417,14 @@ app.post('/api/queue/recommendations', async (req, res) => {
       : [];
 
     const excludeKeys = Array.isArray(body.excludeKeys)
-      ? body.excludeKeys.filter((s): s is string => typeof s === 'string').slice(0, 200)
+      ? body.excludeKeys.filter((s): s is string => typeof s === 'string').slice(0, 240)
+      : [];
+
+    const negativeArtists = Array.isArray(body.negativeArtists)
+      ? body.negativeArtists
+          .filter((s): s is string => typeof s === 'string' && s.trim().length > 0)
+          .map((s) => s.trim().slice(0, 100))
+          .slice(0, 40)
       : [];
 
     const knownPlatforms: MusicPlatformId[] = [
@@ -1371,6 +1458,7 @@ app.post('/api/queue/recommendations', async (req, res) => {
       seeds,
       recentSearches,
       excludeKeys,
+      negativeArtists,
       enabledPlatforms,
       country,
       count,
@@ -1406,7 +1494,9 @@ app.get('/api/app/version', (_req, res) => {
     // Fallback to default version
   }
 
-  const githubRepo = (process.env['GITHUB_REPOSITORY'] || '').trim();
+  const githubRepo = (
+    process.env['GITHUB_REPOSITORY'] || 'helluvaboss2663-web/Universal-Music'
+  ).trim();
   const explicitSetupUrl = (process.env['DESKTOP_SETUP_URL'] || '').trim();
   const downloadUrl = explicitSetupUrl
     ? explicitSetupUrl

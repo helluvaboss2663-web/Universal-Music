@@ -1848,6 +1848,7 @@ export async function recommendQueueTracks(params: {
   seeds: TasteSeed[];
   recentSearches: string[];
   excludeKeys: string[];
+  negativeArtists?: string[];
   enabledPlatforms: MusicPlatformId[];
   country: string;
   count?: number;
@@ -1892,6 +1893,11 @@ export async function recommendQueueTracks(params: {
     .slice(0, 4);
 
   const excluded = new Set(params.excludeKeys.map((k) => k.toLowerCase()));
+  const negativeArtistNorms = new Set(
+    (params.negativeArtists ?? [])
+      .map((a) => normalizeMatchText(extractPrimaryArtist(a)))
+      .filter((a) => a.length >= 2),
+  );
 
   // Pick enabled playable platforms (prefer user's enabled sources; keep apple-music fallback if needed)
   const enabledSet = new Set<MusicPlatformId>(
@@ -1909,7 +1915,14 @@ export async function recommendQueueTracks(params: {
   for (const list of relatedLists) {
     for (const rel of list) {
       const norm = rel.toLowerCase();
-      if (seenRelated.has(norm) || topArtistNorms.has(norm)) continue;
+      const relNormMatch = normalizeMatchText(extractPrimaryArtist(rel));
+      if (
+        seenRelated.has(norm) ||
+        topArtistNorms.has(norm) ||
+        negativeArtistNorms.has(relNormMatch)
+      ) {
+        continue;
+      }
       seenRelated.add(norm);
       relatedArtistsPool.push(rel);
     }
@@ -1980,6 +1993,9 @@ export async function recommendQueueTracks(params: {
     const dedupKey = buildTrackDedupKey(track.title, track.artist);
     if (!dedupKey || dedupKey === '::') continue;
     if (excluded.has(dedupKey) || excluded.has(track.id.toLowerCase())) continue;
+
+    const candidateArtistNorm = normalizeMatchText(extractPrimaryArtist(track.artist));
+    if (negativeArtistNorms.has(candidateArtistNorm)) continue;
 
     // Prefer tracks the user has NOT already saved/played as exact seeds
     const isExactSeed = seedKeys.has(dedupKey);

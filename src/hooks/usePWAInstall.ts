@@ -1,5 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { registerSW } from 'virtual:pwa-register';
+import {
+  downloadAndRunDesktopUpdate,
+  isTauriDesktop,
+  resetBackendOfflineCache,
+} from '../lib/tauriBridge';
 
 declare const __APP_VERSION__: string | undefined;
 
@@ -39,6 +44,7 @@ function isNewerSemver(remote: string, current: string): boolean {
 
 export interface PWAInstallState {
   appVersion: string;
+  isDesktopApp: boolean;
   canInstall: boolean;
   isInstalled: boolean;
   isIOS: boolean;
@@ -49,6 +55,9 @@ export interface PWAInstallState {
   desktopDownloadUrl: string | null;
   releaseNotes: string | null;
   checkingUpdates: boolean;
+  installingUpdate: boolean;
+  updateStatusMsg: string | null;
+  updateErrorMsg: string | null;
   lastCheckedAt: string | null;
   promptInstall: () => Promise<boolean>;
   checkForUpdates: () => Promise<boolean>;
@@ -56,12 +65,13 @@ export interface PWAInstallState {
 }
 
 export function usePWAInstall(): PWAInstallState {
+  const isDesktopApp = isTauriDesktop();
   const [installEvent, setInstallEvent] = useState<BeforeInstallPromptEvent | null>(null);
   const [isInstalled, setIsInstalled] = useState<boolean>(() => {
     if (typeof window === 'undefined') return false;
     const standaloneMatch = window.matchMedia?.('(display-mode: standalone)').matches ?? false;
     const iosStandalone = (window.navigator as { standalone?: boolean }).standalone === true;
-    return standaloneMatch || iosStandalone;
+    return standaloneMatch || iosStandalone || isTauriDesktop();
   });
 
   const [isIOS] = useState<boolean>(() => {
@@ -78,20 +88,28 @@ export function usePWAInstall(): PWAInstallState {
   const [desktopDownloadUrl, setDesktopDownloadUrl] = useState<string | null>(null);
   const [releaseNotes, setReleaseNotes] = useState<string | null>(null);
   const [checkingUpdates, setCheckingUpdates] = useState(false);
+  const [installingUpdate, setInstallingUpdate] = useState(false);
+  const [updateStatusMsg, setUpdateStatusMsg] = useState<string | null>(null);
+  const [updateErrorMsg, setUpdateErrorMsg] = useState<string | null>(null);
   const [lastCheckedAt, setLastCheckedAt] = useState<string | null>(null);
 
   const swUpdateFnRef = useRef<((reloadPage?: boolean) => Promise<void>) | null>(null);
   const swRegistrationRef = useRef<ServiceWorkerRegistration | null>(null);
 
-  const fetchServerVersion = useCallback(async (): Promise<boolean> => {
+  const fetchServerVersion = useCallback(async (): Promise<{
+    newer: boolean;
+    downloadUrl: string | null;
+    version: string | null;
+  }> => {
     try {
-      const resp = await fetch('/api/app/version', { cache: 'no-store' });
-      if (!resp.ok) return false;
+      const resp = await fetch(`/api/app/version?t=${Date.now()}`, { cache: 'no-store' });
+      if (!resp.ok) {
+        return { newer: false, downloadUrl: null, version: null };
+      }
       const data = (await resp.json()) as VersionApiPayload;
       setLastCheckedAt(new Date().toISOString());
-      if (data.downloadUrl) {
-        setDesktopDownloadUrl(data.downloadUrl);
-      }
+      const nextDownloadUrl = data.downloadUrl?.trim() || null;
+      setDesktopDownloadUrl(nextDownloadUrl);
       if (data.releaseNotes) {
         setReleaseNotes(data.releaseNotes);
       }
@@ -99,12 +117,12 @@ export function usePWAInstall(): PWAInstallState {
         setRemoteVersion(data.version);
         const newer = isNewerSemver(data.version, APP_VERSION);
         setRemoteUpdateAvailable(newer);
-        return newer;
+        return { newer, downloadUrl: nextDownloadUrl, version: data.version };
       }
+      return { newer: false, downloadUrl: nextDownloadUrl, version: null };
     } catch {
-      // Ignore offline/network check errors
+      return { newer: false, downloadUrl: null, version: null };
     }
-    return false;
   }, []);
 
   useEffect(() => {
@@ -138,8 +156,7 @@ export function usePWAInstall(): PWAInstallState {
     if (
       typeof window === 'undefined' ||
       !('serviceWorker' in navigator) ||
-      '__TAURI_INTERNALS__' in window ||
-      window.location.hostname === 'tauri.localhost'
+      isTauriDesktop()
     ) {
       void fetchServerVersion();
       return;
@@ -193,26 +210,82 @@ export function usePWAInstall(): PWAInstallState {
 
   const checkForUpdates = useCallback(async (): Promise<boolean> => {
     setCheckingUpdates(true);
+    setUpdateErrorMsg(null);
+    setUpdateStatusMsg(null);
     try {
+      resetBackendOfflineCache();
       await swRegistrationRef.current?.update();
-      const foundNewer = await fetchServerVersion();
-      return foundNewer || needRefresh;
+      const result = await fetchServerVersion();
+      if (result.newer && isDesktopApp && !result.downloadUrl) {
+        setUpdateErrorMsg(
+          `Neue Version v${result.version ?? ''} erkannt, aber auf dem Server ist noch kein Setup.exe-Link hinterlegt (GITHUB_REPOSITORY / DESKTOP_SETUP_URL fehlt).`,
+        );
+      }
+      return result.newer || needRefresh;
     } finally {
       setCheckingUpdates(false);
     }
-  }, [fetchServerVersion, needRefresh]);
+  }, [fetchServerVersion, isDesktopApp, needRefresh]);
 
   const applyUpdate = useCallback(async (): Promise<void> => {
-    if (swUpdateFnRef.current) {
-      await swUpdateFnRef.current(true);
+    setInstallingUpdate(true);
+    setUpdateErrorMsg(null);
+    setUpdateStatusMsg(null);
+
+    try {
+      if (isTauriDesktop()) {
+        resetBackendOfflineCache();
+        let targetUrl = desktopDownloadUrl;
+        if (!targetUrl) {
+          const latest = await fetchServerVersion();
+          targetUrl = latest.downloadUrl;
+        }
+        if (!targetUrl) {
+          setUpdateErrorMsg(
+            'Kein Setup.exe-Download hinterlegt. Bitte GITHUB_REPOSITORY (z. B. user/repo) oder DESKTOP_SETUP_URL auf dem Server setzen.',
+          );
+          return;
+        }
+        setUpdateStatusMsg('Lade neues Windows-Setup herunter…');
+        const outcome = await downloadAndRunDesktopUpdate(targetUrl);
+        setUpdateStatusMsg(outcome.message);
+        return;
+      }
+
+      // Browser / PWA update path
+      if (swUpdateFnRef.current && needRefresh) {
+        setUpdateStatusMsg('Installiere neue App-Version…');
+        await swUpdateFnRef.current(true);
+        return;
+      }
+
+      setUpdateStatusMsg('Aktualisiere App-Cache und lade neu…');
+      await swRegistrationRef.current?.update();
+      if (typeof caches !== 'undefined') {
+        const keys = await caches.keys();
+        await Promise.all(keys.map((key) => caches.delete(key)));
+      }
+      if ('serviceWorker' in navigator) {
+        const regs = await navigator.serviceWorker.getRegistrations();
+        await Promise.all(regs.map((r) => r.update()));
+      }
+      window.location.reload();
+    } catch (err) {
+      setUpdateErrorMsg(
+        err instanceof Error
+          ? err.message
+          : 'Update konnte nicht gestartet werden.',
+      );
+    } finally {
+      setInstallingUpdate(false);
     }
-    window.location.reload();
-  }, []);
+  }, [desktopDownloadUrl, fetchServerVersion, needRefresh]);
 
   const updateAvailable = needRefresh || remoteUpdateAvailable;
 
   return {
     appVersion: APP_VERSION,
+    isDesktopApp,
     canInstall: Boolean(installEvent) && !isInstalled,
     isInstalled,
     isIOS,
@@ -223,6 +296,9 @@ export function usePWAInstall(): PWAInstallState {
     desktopDownloadUrl,
     releaseNotes,
     checkingUpdates,
+    installingUpdate,
+    updateStatusMsg,
+    updateErrorMsg,
     lastCheckedAt,
     promptInstall,
     checkForUpdates,

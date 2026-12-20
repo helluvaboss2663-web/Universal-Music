@@ -9,7 +9,14 @@ import {
   X,
 } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import type { Language, LyricLine, LyricWord, LyricsResponse, TrackItem } from '../types';
+import type {
+  AiLyricsSyncResponse,
+  Language,
+  LyricLine,
+  LyricWord,
+  LyricsResponse,
+  TrackItem,
+} from '../types';
 import { CoverArt } from './PlatformMark';
 
 interface LyricsDrawerProps {
@@ -110,18 +117,53 @@ function renderLiquidSyncedWord(
   );
 }
 
-function WaitingDots({ visible }: { visible: boolean }) {
+function WaitingDots({
+  visible,
+  progress,
+}: {
+  visible: boolean;
+  progress: number;
+}) {
+  const safeProgress = clamp(progress, 0, 1);
+
   return (
     <div
       aria-hidden="true"
-      className={`overflow-hidden transition-all duration-500 ease-[cubic-bezier(0.22,1,0.36,1)] ${
-        visible ? 'h-8 opacity-100 py-1' : 'h-0 opacity-0 py-0 pointer-events-none'
+      className={`overflow-hidden transition-[height,opacity,padding,transform] duration-[520ms] ease-[cubic-bezier(0.22,1,0.36,1)] origin-left ${
+        visible
+          ? 'h-9 opacity-100 py-1.5 scale-100'
+          : 'h-0 opacity-0 py-0 scale-90 pointer-events-none'
       }`}
     >
-      <div className="flex items-center gap-2 pl-1 h-6">
-        <span className="w-2.5 h-2.5 rounded-full bg-white/90 animate-bounce [animation-duration:1.1s]" />
-        <span className="w-2.5 h-2.5 rounded-full bg-white/75 animate-bounce [animation-delay:160ms] [animation-duration:1.1s]" />
-        <span className="w-2.5 h-2.5 rounded-full bg-white/60 animate-bounce [animation-delay:320ms] [animation-duration:1.1s]" />
+      <div className="flex items-center gap-2.5 pl-1 h-6">
+        {[0, 1, 2].map((dotIdx) => {
+          // Each dot lights up consecutively across its third of the instrumental break:
+          // Dot 0: 0.00 -> 0.333, Dot 1: 0.333 -> 0.666, Dot 2: 0.666 -> 1.00 (pure white right as vocals enter!)
+          const segStart = dotIdx / 3;
+          const segEnd = (dotIdx + 1) / 3;
+          const localRaw = clamp((safeProgress - segStart) / (segEnd - segStart), 0, 1);
+          // Smooth Apple Music ease curve for luminosity & breathing scale
+          const eased = localRaw * localRaw * (3 - 2 * localRaw);
+          const isCurrentlyFilling = safeProgress >= segStart && safeProgress < segEnd;
+          const opacity = 0.22 + eased * 0.78;
+          const scale = 0.8 + eased * 0.26 + (isCurrentlyFilling ? Math.sin(localRaw * Math.PI) * 0.08 : 0);
+          const glowOpacity = Math.max(0, eased - 0.15) * 0.75;
+
+          return (
+            <span
+              key={dotIdx}
+              style={{
+                opacity,
+                transform: `scale(${scale.toFixed(3)})`,
+                boxShadow:
+                  glowOpacity > 0.02
+                    ? `0 0 ${(6 + eased * 10).toFixed(1)}px rgba(255,255,255,${glowOpacity.toFixed(3)})`
+                    : 'none',
+              }}
+              className="w-3 h-3 rounded-full bg-white will-change-[transform,opacity]"
+            />
+          );
+        })}
       </div>
     </div>
   );
@@ -145,6 +187,9 @@ export function LyricsDrawer({
   const [preciseTimeMs, setPreciseTimeMs] = useState(() => currentTime * 1000);
   const [syncOffsetMs, setSyncOffsetMs] = useState(0);
   const [showSyncControls, setShowSyncControls] = useState(false);
+  const [aiSyncing, setAiSyncing] = useState(false);
+  const [aiResult, setAiResult] = useState<AiLyricsSyncResponse | null>(null);
+  const [aiError, setAiError] = useState<string | null>(null);
 
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const lineRefs = useRef<Array<HTMLButtonElement | null>>([]);
@@ -170,10 +215,13 @@ export function LyricsDrawer({
     }
   }, [currentTime, isPlaying]);
 
-  // Reset sync offset and lyrics viewport cleanly when switching songs
+  // Reset sync offset, AI feedback, and lyrics viewport cleanly when switching songs
   useEffect(() => {
     setSyncOffsetMs(0);
     syncOffsetRef.current = 0;
+    setAiResult(null);
+    setAiError(null);
+    setAiSyncing(false);
     setManualScrolling(false);
     manualScrollingRef.current = false;
     floatScrollRef.current = 0;
@@ -225,6 +273,54 @@ export function LyricsDrawer({
     return () => controller.abort();
   }, [track]);
 
+  const handleRunAiSync = useCallback(async () => {
+    if (!track || aiSyncing) return;
+    setAiSyncing(true);
+    setAiError(null);
+    setAiResult(null);
+    try {
+      const resp = await fetch('/api/lyrics/ai-sync', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          title: track.title,
+          artist: track.artist,
+          album: track.album,
+          durationMs: track.durationMs,
+          previewUrl: track.previewUrl ?? null,
+          currentCandidateId: lyricsData?.candidateId,
+          currentLines: lyricsData?.lines ?? [],
+          currentTimeSec: currentTime,
+          currentOffsetMs: syncOffsetRef.current,
+        }),
+      });
+      const payload = (await resp.json()) as AiLyricsSyncResponse & { error?: string };
+      if (!resp.ok) {
+        throw new Error(payload.error || 'KI-Sync fehlgeschlagen.');
+      }
+      setAiResult(payload);
+      if (payload.updatedLyrics) {
+        lineRefs.current = [];
+        setLyricsData(payload.updatedLyrics);
+        setSyncOffsetMs(0);
+        syncOffsetRef.current = 0;
+      }
+      if (payload.recommendedOffsetMs !== 0) {
+        setSyncOffsetMs((prev) => {
+          const next = Math.max(-15000, Math.min(15000, prev + payload.recommendedOffsetMs));
+          syncOffsetRef.current = next;
+          return next;
+        });
+      }
+    } catch (err) {
+      setAiError(
+        err instanceof Error ? err.message : 'KI-Sync konnte nicht ausgeführt werden.',
+      );
+    } finally {
+      setAiSyncing(false);
+    }
+  }, [aiSyncing, currentTime, lyricsData, track]);
+
   const isSynced =
     lyricsData?.syncMode === 'word' || lyricsData?.syncMode === 'line';
   const effectiveTimeMs = Math.max(0, preciseTimeMs + syncOffsetMs);
@@ -234,20 +330,31 @@ export function LyricsDrawer({
     return findLineIndexAtTime(lyricsData.lines, effectiveTimeMs);
   }, [effectiveTimeMs, isSynced, lyricsData]);
 
-  // Detect instrumental/vocal pauses between lines so the previous line releases cleanly
-  // and the upcoming line receives focus without lag when singing resumes.
-  const { activeIndex, waitingAfterIndex, isIntroWaiting } = useMemo(() => {
+  // Detect instrumental/vocal pauses between lines and compute exact 0..1 progress
+  // so the 3 Apple Music-style dots brighten left-to-right and reach pure white
+  // right as the singer enters the next line.
+  const { activeIndex, waitingAfterIndex, isIntroWaiting, waitingProgress } = useMemo(() => {
     if (!lyricsData || !isSynced || lyricsData.lines.length === 0) {
-      return { activeIndex: -1, waitingAfterIndex: -2, isIntroWaiting: false };
+      return {
+        activeIndex: -1,
+        waitingAfterIndex: -2,
+        isIntroWaiting: false,
+        waitingProgress: 0,
+      };
     }
     const lines = lyricsData.lines;
     const firstStart = lines[0]?.startMs ?? 0;
 
     if (rawLineIndex === -1) {
+      const introActive = effectiveTimeMs < firstStart && firstStart > 1600;
+      const introProgress = introActive
+        ? clamp(effectiveTimeMs / Math.max(400, firstStart), 0, 1)
+        : 0;
       return {
         activeIndex: -1,
         waitingAfterIndex: -1,
-        isIntroWaiting: effectiveTimeMs < firstStart && firstStart > 1600,
+        isIntroWaiting: introActive,
+        waitingProgress: introProgress,
       };
     }
 
@@ -265,12 +372,20 @@ export function LyricsDrawer({
       typeof next?.startMs === 'number' &&
       next.startMs - lineFinishedAt > 1800 &&
       effectiveTimeMs > lineFinishedAt + 280 &&
-      effectiveTimeMs < next.startMs - 140
+      effectiveTimeMs < next.startMs - 80
     ) {
+      const winStart = lineFinishedAt + 280;
+      const winEnd = next.startMs;
+      const breakProgress = clamp(
+        (effectiveTimeMs - winStart) / Math.max(400, winEnd - winStart),
+        0,
+        1,
+      );
       return {
         activeIndex: -1,
         waitingAfterIndex: rawLineIndex,
         isIntroWaiting: false,
+        waitingProgress: breakProgress,
       };
     }
 
@@ -278,6 +393,7 @@ export function LyricsDrawer({
       activeIndex: rawLineIndex,
       waitingAfterIndex: -2,
       isIntroWaiting: false,
+      waitingProgress: 0,
     };
   }, [effectiveTimeMs, isSynced, lyricsData, rawLineIndex]);
 
@@ -498,6 +614,26 @@ export function LyricsDrawer({
         </div>
 
         <div className="flex items-center gap-1 shrink-0">
+          {track && !loading && (
+            <button
+              type="button"
+              onClick={() => void handleRunAiSync()}
+              disabled={aiSyncing}
+              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-white/15 bg-white/10 hover:bg-white/20 text-[11px] font-medium text-white transition-colors disabled:opacity-55"
+              title={
+                lang === 'de'
+                  ? 'Lyrics per KI live prüfen & Takt kalibrieren'
+                  : 'Verify lyrics & calibrate sync with AI'
+              }
+            >
+              {aiSyncing ? (
+                <Loader2 className="w-3 h-3 animate-spin um-accent-text" />
+              ) : (
+                <Sparkles className="w-3 h-3 um-accent-text" />
+              )}
+              <span>{aiSyncing ? (lang === 'de' ? 'Prüfe…' : 'Checking…') : 'KI-Sync'}</span>
+            </button>
+          )}
           {isSynced && (
             <button
               type="button"
@@ -535,6 +671,67 @@ export function LyricsDrawer({
           </button>
         </div>
       </div>
+
+      {/* Live AI Lyrics Verification & Sync Feedback Strip */}
+      {(aiResult || aiError) && (
+        <div
+          className={`relative z-10 px-5 py-2.5 border-b border-white/10 text-[11px] flex items-start justify-between gap-3 ${
+            aiError
+              ? 'bg-rose-500/15 text-rose-200'
+              : aiResult?.matchesAudio
+                ? 'bg-emerald-500/12 text-emerald-200'
+                : 'bg-amber-500/15 text-amber-200'
+          }`}
+        >
+          <div className="space-y-0.5 min-w-0">
+            {aiError ? (
+              <p className="leading-snug">{aiError}</p>
+            ) : aiResult ? (
+              <>
+                <div className="flex flex-wrap items-center gap-1.5 font-semibold">
+                  <Sparkles className="w-3 h-3 shrink-0" />
+                  <span>
+                    {aiResult.matchesAudio
+                      ? lang === 'de'
+                        ? `Lyrics stimmen (${aiResult.confidence}%)`
+                        : `Lyrics verified (${aiResult.confidence}%)`
+                      : lang === 'de'
+                        ? 'Abweichung erkannt'
+                        : 'Mismatch detected'}
+                  </span>
+                  {aiResult.usedAudio && (
+                    <span className="opacity-75 font-normal">· Audio geprüft</span>
+                  )}
+                  {aiResult.updatedLyrics && (
+                    <span className="opacity-90 font-normal">· Version getauscht</span>
+                  )}
+                  {aiResult.recommendedOffsetMs !== 0 && (
+                    <span className="font-mono-num opacity-95">
+                      · Offset{' '}
+                      {aiResult.recommendedOffsetMs > 0
+                        ? `+${aiResult.recommendedOffsetMs}`
+                        : aiResult.recommendedOffsetMs}
+                      ms
+                    </span>
+                  )}
+                </div>
+                <p className="text-white/80 leading-snug">{aiResult.explanation}</p>
+              </>
+            ) : null}
+          </div>
+          <button
+            type="button"
+            onClick={() => {
+              setAiResult(null);
+              setAiError(null);
+            }}
+            className="p-0.5 rounded hover:bg-white/10 text-white/60 hover:text-white shrink-0"
+            aria-label={lang === 'de' ? 'Hinweis schließen' : 'Dismiss'}
+          >
+            <X className="w-3 h-3" />
+          </button>
+        </div>
+      )}
 
       {/* Optional compact Latency / Offset calibration strip */}
       {isSynced && showSyncControls && (
@@ -651,7 +848,7 @@ export function LyricsDrawer({
         ) : (
           <div className="relative space-y-6 pb-36 pt-2">
             {/* Intro waiting dots before line 0 */}
-            <WaitingDots visible={isIntroWaiting} />
+            <WaitingDots visible={isIntroWaiting} progress={waitingProgress} />
 
             {lyricsData.lines.map((line, idx) => {
               const safeText = (line.text ?? '').trim();
@@ -735,7 +932,10 @@ export function LyricsDrawer({
                   >
                     {renderLineContent(line, linePhase)}
                   </button>
-                  <WaitingDots visible={showInlineBreakDots} />
+                  <WaitingDots
+                    visible={showInlineBreakDots}
+                    progress={showInlineBreakDots ? waitingProgress : 0}
+                  />
                 </div>
               );
             })}

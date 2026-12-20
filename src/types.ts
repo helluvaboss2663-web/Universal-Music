@@ -8,6 +8,7 @@ export type MusicPlatformId =
 export type SearchType = 'all' | 'song' | 'album' | 'artist';
 export type NavPage =
   | 'home'
+  | 'hate-or-love'
   | 'search'
   | 'library'
   | 'appearance'
@@ -179,7 +180,21 @@ export interface LyricsResponse {
   title: string;
   artist: string;
   geniusUrl: string;
+  candidateId?: number;
   lines: LyricLine[];
+}
+
+export interface AiLyricsSyncResponse {
+  matchesAudio: boolean;
+  confidence: number;
+  recommendedOffsetMs: number;
+  issue: 'none' | 'wrong_song' | 'wrong_version' | 'offset_drift' | 'missing_preview';
+  explanation: string;
+  usedAudio: boolean;
+  bestCandidateId: number | null;
+  matchedLineIndex: number | null;
+  matchedAtSec: number | null;
+  updatedLyrics: LyricsResponse | null;
 }
 
 export interface QueueRecommendationsResponse {
@@ -187,4 +202,22 @@ export interface QueueRecommendationsResponse {
   topArtists: string[];
   relatedArtists: string[];
   mode: 'personalized' | 'discovery';
+}
+
+export interface TrackBehaviorStat {
+  track: TrackItem;
+  playCount: number;
+  totalListenMs: number;
+  skipCount: number;
+  repeatCount: number;
+  lastPlayedAt: string;
+  lastSkippedAt?: string | null;
+}
+
+export type SwipeVerdict = 'love' | 'hate';
+
+export interface SwipeEntry {
+  track: TrackItem;
+  verdict: SwipeVerdict;
+  swipedAt: string;
 }

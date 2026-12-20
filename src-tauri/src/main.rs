@@ -74,6 +74,28 @@ async fn fetch_itunes_json(
     resp.text().await.map_err(|e| e.to_string())
 }
 
+fn is_allowed_update_url(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if !trimmed.starts_with("https://") {
+        return false;
+    }
+    let without_scheme = &trimmed["https://".len()..];
+    let host_part = without_scheme
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let host = host_part.split(':').next().unwrap_or("");
+    matches!(
+        host,
+        "github.com"
+            | "objects.githubusercontent.com"
+            | "release-assets.githubusercontent.com"
+            | "raw.githubusercontent.com"
+            | "universal-music.ai.studio"
+    )
+}
+
 #[tauri::command]
 fn open_external_url(app: tauri::AppHandle, url: String) -> Result<(), String> {
     if !url.starts_with("https://") {
@@ -82,6 +104,72 @@ fn open_external_url(app: tauri::AppHandle, url: String) -> Result<(), String> {
     app.opener()
         .open_url(&url, None::<&str>)
         .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn download_and_run_update(app: tauri::AppHandle, url: String) -> Result<String, String> {
+    let cleaned = url.trim().to_string();
+    if !is_allowed_update_url(&cleaned) {
+        return Err("Download-Quelle nicht erlaubt.".to_string());
+    }
+
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(120))
+        .user_agent("UniversalMusic-Updater/1.0")
+        .build()
+        .map_err(|e| format!("Updater-Client fehlgeschlagen: {e}"))?;
+
+    let resp = client
+        .get(&cleaned)
+        .send()
+        .await
+        .map_err(|e| format!("Download fehlgeschlagen: {e}"))?;
+
+    if !resp.status().is_success() {
+        return Err(format!("Download antwortet mit HTTP {}", resp.status()));
+    }
+
+    let final_url = resp.url().as_str().to_string();
+    if !is_allowed_update_url(&final_url) {
+        return Err("Weiterleitung auf nicht erlaubte Domain blockiert.".to_string());
+    }
+
+    let bytes = resp
+        .bytes()
+        .await
+        .map_err(|e| format!("Fehler beim Lesen des Setups: {e}"))?;
+
+    // Reject HTML error pages or oversized files; require Windows PE 'MZ' header
+    if bytes.len() < 500_000 || bytes.len() > 300_000_000 {
+        return Err(format!("Ungültige Dateigröße ({} Bytes).", bytes.len()));
+    }
+    if !bytes.starts_with(b"MZ") {
+        return Err("Heruntergeladene Datei ist keine gültige Windows-Setup.exe.".to_string());
+    }
+
+    let installer_path = std::env::temp_dir().join("Universal-Music-Setup.exe");
+    std::fs::write(&installer_path, &bytes)
+        .map_err(|e| format!("Setup konnte nicht gespeichert werden: {e}"))?;
+
+    #[cfg(target_os = "windows")]
+    {
+        std::process::Command::new(&installer_path)
+            .spawn()
+            .map_err(|e| format!("Setup konnte nicht gestartet werden: {e}"))?;
+
+        let app_to_exit = app.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(600));
+            app_to_exit.exit(0);
+        });
+        return Ok(installer_path.to_string_lossy().to_string());
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = app;
+        Err("Direkte Setup-Ausführung wird nur unter Windows unterstützt.".to_string())
+    }
 }
 
 async fn check_for_desktop_update(app: tauri::AppHandle) {
@@ -111,7 +199,7 @@ async fn check_for_desktop_update(app: tauri::AppHandle) {
         return;
     }
 
-    let Some(download_url) = payload.download_url.filter(|u| u.starts_with("https://")) else {
+    let Some(download_url) = payload.download_url.filter(|u| is_allowed_update_url(u)) else {
         return;
     };
 
@@ -122,22 +210,28 @@ async fn check_for_desktop_update(app: tauri::AppHandle) {
         .unwrap_or_default();
 
     let message = format!(
-        "Eine neue Version von Universal Music (v{}) ist verfügbar (installiert: v{}).{notes}\n\nMöchtest du das neue Setup jetzt herunterladen und installieren?",
+        "Eine neue Version von Universal Music (v{}) ist verfügbar (installiert: v{}).{notes}\n\nMöchtest du das Update jetzt automatisch herunterladen und installieren?",
         payload.version, current_version
     );
 
-    let app_for_open = app.clone();
+    let app_for_update = app.clone();
     app.dialog()
         .message(message)
         .title("Universal Music – Update verfügbar")
         .kind(MessageDialogKind::Info)
         .buttons(MessageDialogButtons::OkCancelCustom(
-            "Update herunterladen".to_string(),
+            "Update installieren".to_string(),
             "Später".to_string(),
         ))
         .show(move |accepted| {
             if accepted {
-                let _ = app_for_open.opener().open_url(&download_url, None::<&str>);
+                let handle = app_for_update.clone();
+                let url = download_url.clone();
+                tauri::async_runtime::spawn(async move {
+                    if download_and_run_update(handle.clone(), url.clone()).await.is_err() {
+                        let _ = handle.opener().open_url(&url, None::<&str>);
+                    }
+                });
             }
         });
 }
@@ -146,7 +240,11 @@ fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
-        .invoke_handler(tauri::generate_handler![fetch_itunes_json, open_external_url])
+        .invoke_handler(tauri::generate_handler![
+            fetch_itunes_json,
+            open_external_url,
+            download_and_run_update
+        ])
         .setup(|app| {
             let handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {

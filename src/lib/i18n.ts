@@ -4,6 +4,7 @@ export const COPY = {
   de: {
     nav: {
       home: 'Home',
+      hateOrLove: 'Hate or Love',
       search: 'Suche',
       library: 'Bibliothek',
       accounts: 'Connected Platforms',
@@ -237,6 +238,7 @@ export const COPY = {
   en: {
     nav: {
       home: 'Home',
+      hateOrLove: 'Hate or Love',
       search: 'Search',
       library: 'Library',
       accounts: 'Connected Platforms',

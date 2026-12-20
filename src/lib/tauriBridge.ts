@@ -468,19 +468,22 @@ async function handleLocalApiFallback(
   }
 
   if (pathname === '/api/queue/recommendations' && init?.method?.toUpperCase() === 'POST') {
-    let seeds: Array<{ title: string; artist: string }> = [];
+    let seeds: Array<{ title: string; artist: string; weight?: number }> = [];
     let excludeKeys: string[] = [];
+    let negativeArtists: string[] = [];
     let country = 'DE';
     let count = 8;
     try {
       const body = JSON.parse(String(init.body || '{}')) as {
-        seeds?: Array<{ title: string; artist: string }>;
+        seeds?: Array<{ title: string; artist: string; weight?: number }>;
         excludeKeys?: string[];
+        negativeArtists?: string[];
         country?: string;
         count?: number;
       };
       if (Array.isArray(body.seeds)) seeds = body.seeds;
       if (Array.isArray(body.excludeKeys)) excludeKeys = body.excludeKeys;
+      if (Array.isArray(body.negativeArtists)) negativeArtists = body.negativeArtists;
       if (body.country) country = body.country;
       if (typeof body.count === 'number') count = body.count;
     } catch {
@@ -488,14 +491,42 @@ async function handleLocalApiFallback(
     }
 
     const excluded = new Set(excludeKeys.map((k) => k.toLowerCase()));
-    const topArtists = Array.from(
-      new Set(seeds.map((s) => s.artist.trim()).filter(Boolean)),
-    ).slice(0, 4);
-    const queryTerm = topArtists[Math.floor(Math.random() * topArtists.length)] || 'pop hits';
-    const candidates = await fetchItunesCatalog(nativeFetch, queryTerm, country, 'song', 24);
+    const negNorms = new Set(
+      negativeArtists
+        .map((a) => (a.split(/\s*(?:,|&|feat\.|ft\.)\s*/i)[0] || a).toLowerCase().trim())
+        .filter(Boolean),
+    );
+    const artistWeightMap = new Map<string, number>();
+    for (const s of seeds) {
+      const primary = (s.artist.split(/\s*(?:,|&|feat\.|ft\.)\s*/i)[0] || s.artist).trim();
+      const norm = primary.toLowerCase();
+      if (!primary || negNorms.has(norm)) continue;
+      const w = typeof s.weight === 'number' && s.weight > 0 ? s.weight : 1;
+      artistWeightMap.set(primary, (artistWeightMap.get(primary) ?? 0) + w);
+    }
+    const topArtists = Array.from(artistWeightMap.entries())
+      .sort((a, b) => b[1] - a[1])
+      .map(([name]) => name)
+      .slice(0, 5);
+    const queryTerm =
+      topArtists.length > 0
+        ? topArtists[Math.floor(Math.random() * Math.min(3, topArtists.length))]
+        : 'top pop hits';
+    const candidates = await fetchItunesCatalog(nativeFetch, queryTerm, country, 'song', 28);
     const tracks = candidates
-      .filter((tr) => !excluded.has(`${tr.title.toLowerCase()}::${tr.artist.toLowerCase()}`))
-      .slice(0, Math.max(1, Math.min(12, count)));
+      .filter((tr) => {
+        const key = `${tr.title.toLowerCase()}::${(tr.artist.split(/\s*(?:,|&|feat\.|ft\.)\s*/i)[0] || tr.artist).toLowerCase().trim()}`;
+        const artistNorm = (tr.artist.split(/\s*(?:,|&|feat\.|ft\.)\s*/i)[0] || tr.artist)
+          .toLowerCase()
+          .trim();
+        return (
+          !excluded.has(tr.id.toLowerCase()) &&
+          !excluded.has(key) &&
+          !negNorms.has(artistNorm)
+        );
+      })
+      .sort(() => Math.random() - 0.5)
+      .slice(0, Math.max(1, Math.min(16, count)));
 
     const payload: QueueRecommendationsResponse = {
       tracks,
@@ -569,17 +600,69 @@ async function handleLocalApiFallback(
     const appVer =
       typeof (globalThis as { __APP_VERSION__?: string }).__APP_VERSION__ === 'string'
         ? (globalThis as { __APP_VERSION__?: string }).__APP_VERSION__!
-        : '1.0.1';
+        : '1.0.6';
     return jsonResponse({
       version: appVer,
-      downloadUrl: null,
-      githubRepo: null,
+      downloadUrl:
+        'https://github.com/helluvaboss2663-web/Universal-Music/releases/latest/download/Universal-Music-Setup.exe',
+      githubRepo: 'helluvaboss2663-web/Universal-Music',
       releaseNotes: null,
       checkedAt: new Date().toISOString(),
     });
   }
 
   return jsonResponse({ error: 'Offline / Backend nicht erreichbar' }, 503);
+}
+
+export async function downloadAndRunDesktopUpdate(
+  downloadUrl: string,
+): Promise<{ mode: 'installer' | 'browser'; message: string }> {
+  const cleaned = downloadUrl.trim();
+  if (!/^https:\/\//i.test(cleaned)) {
+    throw new Error('Nur sichere https:// Download-Links sind erlaubt.');
+  }
+
+  const internals = (
+    window as unknown as {
+      __TAURI_INTERNALS__?: {
+        invoke?: <T>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
+      };
+    }
+  ).__TAURI_INTERNALS__;
+
+  if (internals?.invoke) {
+    try {
+      await internals.invoke<string>('download_and_run_update', { url: cleaned });
+      return {
+        mode: 'installer',
+        message: 'Setup wird gestartet – die App schließt sich zur Installation.',
+      };
+    } catch {
+      // Older desktop builds (<= v1.0.5) don't have download_and_run_update yet; fall back to system browser
+      try {
+        await internals.invoke('open_external_url', { url: cleaned });
+        return {
+          mode: 'browser',
+          message: 'Download wurde im Standard-Browser gestartet. Danach die Setup.exe ausführen.',
+        };
+      } catch {
+        // Fall through to window.location below
+      }
+    }
+  }
+
+  // Last-resort browser download fallback
+  const anchor = document.createElement('a');
+  anchor.href = cleaned;
+  anchor.target = '_blank';
+  anchor.rel = 'noopener noreferrer';
+  document.body.appendChild(anchor);
+  anchor.click();
+  anchor.remove();
+  return {
+    mode: 'browser',
+    message: 'Download wurde geöffnet. Danach die neue Setup.exe ausführen.',
+  };
 }
 
 let bridgeInstalled = false;
@@ -615,8 +698,10 @@ export function installTauriApiBridge(): void {
       return nativeFetch(input, init);
     }
 
-    // If the remote server recently returned 404/CORS error/HTML, skip waiting and answer instantly
-    if (Date.now() < backendOfflineUntil) {
+    const isVersionCheck = parsed.pathname === '/api/app/version';
+
+    // Always allow /api/app/version to reach the live server so update checks never get stuck offline
+    if (!isVersionCheck && Date.now() < backendOfflineUntil) {
       return handleLocalApiFallback(nativeFetch, parsed, init);
     }
 
@@ -631,12 +716,16 @@ export function installTauriApiBridge(): void {
         backendOfflineUntil = 0;
         return resp;
       }
-      backendOfflineUntil = Date.now() + 120_000;
+      if (!isVersionCheck) {
+        backendOfflineUntil = Date.now() + 120_000;
+      }
     } catch (err) {
       if (init?.signal?.aborted) {
         throw err;
       }
-      backendOfflineUntil = Date.now() + 120_000;
+      if (!isVersionCheck) {
+        backendOfflineUntil = Date.now() + 120_000;
+      }
     }
 
     return handleLocalApiFallback(nativeFetch, parsed, init);

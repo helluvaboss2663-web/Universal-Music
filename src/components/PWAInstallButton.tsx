@@ -40,11 +40,28 @@ export function PWAInstallBanner({
         <button
           type="button"
           onClick={() => void pwa.applyUpdate()}
-          className="w-full flex items-center justify-center gap-1.5 px-3 py-1.5 um-radius-sm um-accent-bg text-[#090b0f] text-xs font-semibold hover:brightness-110 transition-all um-accent-ring"
+          disabled={pwa.installingUpdate}
+          className="w-full flex items-center justify-center gap-1.5 px-3 py-1.5 um-radius-sm um-accent-bg text-[#090b0f] text-xs font-semibold hover:brightness-110 transition-all disabled:opacity-60 um-accent-ring"
         >
-          <RefreshCw className="w-3.5 h-3.5" />
-          <span>{t.desktop.updateNowBtn}</span>
+          {pwa.installingUpdate ? (
+            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+          ) : (
+            <RefreshCw className="w-3.5 h-3.5" />
+          )}
+          <span>
+            {pwa.installingUpdate
+              ? lang === 'de'
+                ? 'Wird geladen…'
+                : 'Downloading…'
+              : t.desktop.updateNowBtn}
+          </span>
         </button>
+        {pwa.updateErrorMsg && (
+          <p className="text-[11px] text-rose-300 leading-snug">{pwa.updateErrorMsg}</p>
+        )}
+        {pwa.updateStatusMsg && !pwa.updateErrorMsg && (
+          <p className="text-[11px] text-emerald-300 leading-snug">{pwa.updateStatusMsg}</p>
+        )}
       </div>
     );
   }
@@ -149,10 +166,21 @@ export function DesktopInstallerCard({
           <button
             type="button"
             onClick={() => void pwa.applyUpdate()}
-            className="inline-flex items-center gap-2 px-4 py-2 um-radius-sm um-accent-bg text-[#090b0f] text-xs font-semibold hover:brightness-110 transition-all um-accent-ring"
+            disabled={pwa.installingUpdate}
+            className="inline-flex items-center gap-2 px-4 py-2 um-radius-sm um-accent-bg text-[#090b0f] text-xs font-semibold hover:brightness-110 transition-all disabled:opacity-60 um-accent-ring"
           >
-            <RefreshCw className="w-3.5 h-3.5" />
-            <span>{t.desktop.updateNowBtn}</span>
+            {pwa.installingUpdate ? (
+              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+            ) : (
+              <RefreshCw className="w-3.5 h-3.5" />
+            )}
+            <span>
+              {pwa.installingUpdate
+                ? lang === 'de'
+                  ? 'Update wird geladen…'
+                  : 'Downloading update…'
+                : t.desktop.updateNowBtn}
+            </span>
           </button>
         ) : (
           <button
@@ -186,9 +214,15 @@ export function DesktopInstallerCard({
         )}
       </div>
 
-      {checkStatusMsg && (
+      {pwa.updateErrorMsg && (
+        <p className="text-xs text-rose-300 leading-relaxed" role="alert">
+          {pwa.updateErrorMsg}
+        </p>
+      )}
+
+      {!pwa.updateErrorMsg && (pwa.updateStatusMsg || checkStatusMsg) && (
         <p className="text-xs text-[var(--um-text-secondary)]" role="status">
-          {checkStatusMsg}
+          {pwa.updateStatusMsg || checkStatusMsg}
         </p>
       )}
 

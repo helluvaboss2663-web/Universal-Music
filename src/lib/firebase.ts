@@ -2,25 +2,48 @@ import { initializeApp } from 'firebase/app';
 import {
   GoogleAuthProvider,
   browserLocalPersistence,
+  createUserWithEmailAndPassword,
   getAuth,
   getRedirectResult,
   onAuthStateChanged,
+  reload,
+  sendEmailVerification,
+  sendPasswordResetEmail,
   setPersistence,
+  signInWithEmailAndPassword,
   signInWithPopup,
   signInWithRedirect,
   signOut,
+  updateProfile,
   type User,
 } from 'firebase/auth';
 import {
+  collection,
+  deleteDoc,
   doc,
   getDoc,
   getDocFromServer,
+  getDocs,
   getFirestore,
+  limit,
+  orderBy,
+  query,
   serverTimestamp,
   setDoc,
   updateDoc,
+  where,
+  type DocumentData,
 } from 'firebase/firestore';
 import firebaseConfig from '../../firebase-applet-config.json';
+import type {
+  MusicPlatformId,
+  PlayedTrackEntry,
+  Playlist,
+  SwipeEntry,
+  SwipeVerdict,
+  TrackBehaviorStat,
+  TrackItem,
+} from '../types';
 import { isTauriDesktop } from './tauriBridge';
 
 export const PRIMARY_ADMIN_EMAIL = 'helluvaboss2663@gmail.com';
@@ -95,9 +118,7 @@ async function testConnection(): Promise<void> {
 }
 void testConnection();
 
-export function subscribeAuthState(
-  cb: (user: User | null) => void,
-): () => void {
+export function subscribeAuthState(cb: (user: User | null) => void): () => void {
   return onAuthStateChanged(auth, cb);
 }
 
@@ -129,7 +150,47 @@ export async function signInWithGoogle(): Promise<User | null> {
   return cred.user;
 }
 
+export async function signInWithEmail(email: string, password: string): Promise<User> {
+  const cred = await signInWithEmailAndPassword(auth, email.trim(), password);
+  return cred.user;
+}
+
+export async function registerWithEmail(
+  email: string,
+  password: string,
+  displayName?: string,
+): Promise<User> {
+  const cred = await createUserWithEmailAndPassword(auth, email.trim(), password);
+  const cleanName = (displayName || email.split('@')[0] || 'User').trim().slice(0, 120);
+  if (cleanName) {
+    await updateProfile(cred.user, { displayName: cleanName }).catch(() => {
+      // Non-fatal if profile name update fails
+    });
+  }
+  await sendEmailVerification(cred.user).catch(() => {
+    // Non-fatal; user can resend in Settings
+  });
+  return cred.user;
+}
+
+export async function sendVerificationEmailToCurrentUser(): Promise<void> {
+  if (!auth.currentUser) throw new Error('Kein Benutzer angemeldet');
+  await sendEmailVerification(auth.currentUser);
+}
+
+export async function sendPasswordReset(email: string): Promise<void> {
+  await sendPasswordResetEmail(auth, email.trim());
+}
+
+export async function reloadCurrentUser(): Promise<User | null> {
+  if (!auth.currentUser) return null;
+  await reload(auth.currentUser);
+  await auth.currentUser.getIdToken(true);
+  return auth.currentUser;
+}
+
 export async function signOutAccount(): Promise<void> {
+  knownDocPaths.clear();
   await signOut(auth);
 }
 
@@ -220,5 +281,494 @@ export async function saveAdminModePreference(
     });
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, userPath);
+  }
+}
+
+// ============================================================
+// Per-User Cloud Library, Behavior Stats & Hate/Love Sync
+// ============================================================
+
+const knownDocPaths = new Set<string>();
+
+function canSyncCloud(uid: string | undefined): uid is string {
+  return Boolean(
+    uid &&
+      auth.currentUser &&
+      auth.currentUser.uid === uid &&
+      auth.currentUser.emailVerified,
+  );
+}
+
+const VALID_PLATFORMS = new Set<MusicPlatformId>([
+  'apple-music',
+  'spotify',
+  'soundcloud',
+  'youtube-music',
+  'deezer',
+  'tidal',
+]);
+
+export function toSafeDocKey(raw: string): string {
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b9;
+  for (let i = 0; i < raw.length; i += 1) {
+    const ch = raw.charCodeAt(i);
+    h1 ^= ch;
+    h1 = Math.imul(h1, 0x01000193);
+    h2 ^= ch + (i << 1);
+    h2 = Math.imul(h2, 0x85ebca6b);
+  }
+  const hash = `${(h1 >>> 0).toString(16).padStart(8, '0')}${(h2 >>> 0).toString(16).padStart(8, '0')}`;
+  const slug = raw
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '_')
+    .replace(/^_+|_+$/g, '')
+    .slice(0, 48);
+  return slug ? `t_${slug}_${hash}` : `t_${hash}`;
+}
+
+function sanitizeTrackPayload(track: TrackItem) {
+  const safePlatform: MusicPlatformId = VALID_PLATFORMS.has(track.platform)
+    ? track.platform
+    : 'apple-music';
+  const safeType: 'song' | 'album' | 'artist' =
+    track.type === 'album' || track.type === 'artist' ? track.type : 'song';
+  const duration =
+    typeof track.durationMs === 'number' &&
+    Number.isFinite(track.durationMs) &&
+    track.durationMs >= 0
+      ? Math.min(86_400_000, Math.round(track.durationMs))
+      : null;
+  return {
+    trackId: String(track.id || 'unknown').slice(0, 240),
+    platform: safePlatform,
+    title: String(track.title || '').slice(0, 260),
+    artist: String(track.artist || '').slice(0, 260),
+    album: String(track.album || '').slice(0, 260),
+    coverUrl: track.coverUrl ? String(track.coverUrl).slice(0, 1000) : null,
+    externalUrl: String(track.externalUrl || '').slice(0, 1000),
+    previewUrl: track.previewUrl ? String(track.previewUrl).slice(0, 1000) : null,
+    releaseDate: track.releaseDate ? String(track.releaseDate).slice(0, 40) : null,
+    durationMs: duration,
+    trackType: safeType,
+  };
+}
+
+function docToTrack(data: DocumentData): TrackItem | null {
+  if (
+    typeof data.trackId !== 'string' ||
+    typeof data.title !== 'string' ||
+    typeof data.artist !== 'string'
+  ) {
+    return null;
+  }
+  const platform = VALID_PLATFORMS.has(data.platform as MusicPlatformId)
+    ? (data.platform as MusicPlatformId)
+    : 'apple-music';
+  const trackType =
+    data.trackType === 'album' || data.trackType === 'artist'
+      ? data.trackType
+      : 'song';
+  return {
+    id: data.trackId,
+    platform,
+    title: data.title,
+    artist: data.artist,
+    album: typeof data.album === 'string' ? data.album : '',
+    coverUrl: typeof data.coverUrl === 'string' ? data.coverUrl : null,
+    externalUrl: typeof data.externalUrl === 'string' ? data.externalUrl : '',
+    previewUrl: typeof data.previewUrl === 'string' ? data.previewUrl : null,
+    releaseDate: typeof data.releaseDate === 'string' ? data.releaseDate : null,
+    durationMs: typeof data.durationMs === 'number' ? data.durationMs : null,
+    type: trackType,
+  };
+}
+
+export interface UserCloudData {
+  favorites: TrackItem[];
+  recentlyPlayed: PlayedTrackEntry[];
+  playlists: Playlist[];
+  behaviorStats: Record<string, TrackBehaviorStat>;
+  swipes: Record<string, SwipeEntry>;
+}
+
+export async function loadUserCloudData(uid: string): Promise<UserCloudData | null> {
+  if (!canSyncCloud(uid)) return null;
+  knownDocPaths.clear();
+
+  const favPath = `users/${uid}/favorites`;
+  const recPath = `users/${uid}/recent`;
+  const plPath = `users/${uid}/playlists`;
+  const behPath = `users/${uid}/behavior`;
+  const swpPath = `users/${uid}/swipes`;
+
+  try {
+    const [favSnap, recSnap, plSnap, behSnap, swpSnap] = await Promise.all([
+      getDocs(
+        query(
+          collection(db, favPath),
+          where('ownerId', '==', uid),
+          orderBy('updatedAt', 'desc'),
+          limit(100),
+        ),
+      ),
+      getDocs(
+        query(
+          collection(db, recPath),
+          where('ownerId', '==', uid),
+          orderBy('updatedAt', 'desc'),
+          limit(50),
+        ),
+      ),
+      getDocs(
+        query(
+          collection(db, plPath),
+          where('ownerId', '==', uid),
+          orderBy('updatedAt', 'desc'),
+          limit(40),
+        ),
+      ),
+      getDocs(
+        query(
+          collection(db, behPath),
+          where('ownerId', '==', uid),
+          orderBy('updatedAt', 'desc'),
+          limit(150),
+        ),
+      ),
+      getDocs(
+        query(
+          collection(db, swpPath),
+          where('ownerId', '==', uid),
+          orderBy('updatedAt', 'desc'),
+          limit(200),
+        ),
+      ),
+    ]);
+
+    const favorites: TrackItem[] = [];
+    for (const d of favSnap.docs) {
+      knownDocPaths.add(`${favPath}/${d.id}`);
+      const tr = docToTrack(d.data());
+      if (tr) favorites.push(tr);
+    }
+
+    const recentlyPlayed: PlayedTrackEntry[] = [];
+    for (const d of recSnap.docs) {
+      knownDocPaths.add(`${recPath}/${d.id}`);
+      const data = d.data();
+      const tr = docToTrack(data);
+      if (tr) {
+        recentlyPlayed.push({
+          track: tr,
+          playedAt:
+            typeof data.playedAtIso === 'string'
+              ? data.playedAtIso
+              : new Date().toISOString(),
+        });
+      }
+    }
+
+    const playlists: Playlist[] = [];
+    await Promise.all(
+      plSnap.docs.map(async (plDoc) => {
+        knownDocPaths.add(`${plPath}/${plDoc.id}`);
+        const plData = plDoc.data();
+        const tracksPath = `${plPath}/${plDoc.id}/tracks`;
+        const trSnap = await getDocs(
+          query(
+            collection(db, tracksPath),
+            where('ownerId', '==', uid),
+            limit(100),
+          ),
+        );
+        const tracks: TrackItem[] = [];
+        for (const trDoc of trSnap.docs) {
+          knownDocPaths.add(`${tracksPath}/${trDoc.id}`);
+          const tr = docToTrack(trDoc.data());
+          if (tr) tracks.push(tr);
+        }
+        playlists.push({
+          id: typeof plData.playlistId === 'string' ? plData.playlistId : plDoc.id,
+          name: typeof plData.name === 'string' ? plData.name : 'Playlist',
+          createdAt:
+            typeof plData.createdAtIso === 'string'
+              ? plData.createdAtIso
+              : new Date().toISOString(),
+          tracks,
+        });
+      }),
+    );
+
+    const behaviorStats: Record<string, TrackBehaviorStat> = {};
+    for (const d of behSnap.docs) {
+      knownDocPaths.add(`${behPath}/${d.id}`);
+      const data = d.data();
+      const tr = docToTrack(data);
+      if (tr) {
+        behaviorStats[tr.id] = {
+          track: tr,
+          playCount: typeof data.playCount === 'number' ? data.playCount : 0,
+          totalListenMs:
+            typeof data.totalListenMs === 'number' ? data.totalListenMs : 0,
+          skipCount: typeof data.skipCount === 'number' ? data.skipCount : 0,
+          repeatCount: typeof data.repeatCount === 'number' ? data.repeatCount : 0,
+          lastPlayedAt:
+            typeof data.lastPlayedAtIso === 'string'
+              ? data.lastPlayedAtIso
+              : new Date().toISOString(),
+          lastSkippedAt:
+            typeof data.lastSkippedAtIso === 'string' ? data.lastSkippedAtIso : null,
+        };
+      }
+    }
+
+    const swipes: Record<string, SwipeEntry> = {};
+    for (const d of swpSnap.docs) {
+      knownDocPaths.add(`${swpPath}/${d.id}`);
+      const data = d.data();
+      const tr = docToTrack(data);
+      const verdict: SwipeVerdict | null =
+        data.verdict === 'love' || data.verdict === 'hate' ? data.verdict : null;
+      if (tr && verdict) {
+        swipes[tr.id] = {
+          track: tr,
+          verdict,
+          swipedAt:
+            typeof data.swipedAtIso === 'string'
+              ? data.swipedAtIso
+              : new Date().toISOString(),
+        };
+      }
+    }
+
+    return { favorites, recentlyPlayed, playlists, behaviorStats, swipes };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, `users/${uid}`);
+  }
+}
+
+async function upsertScopedDoc(
+  path: string,
+  createFields: Record<string, unknown>,
+  updateFields: Record<string, unknown>,
+): Promise<void> {
+  const ref = doc(db, path);
+  try {
+    if (knownDocPaths.has(path)) {
+      await updateDoc(ref, { ...updateFields, updatedAt: serverTimestamp() });
+      return;
+    }
+    const existingSnap = await getDoc(ref);
+    if (existingSnap.exists()) {
+      knownDocPaths.add(path);
+      await updateDoc(ref, { ...updateFields, updatedAt: serverTimestamp() });
+    } else {
+      await setDoc(ref, {
+        ...createFields,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+      knownDocPaths.add(path);
+    }
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+export async function syncFavoriteUpsert(uid: string, track: TrackItem): Promise<void> {
+  if (!canSyncCloud(uid)) return;
+  const key = toSafeDocKey(track.id);
+  const path = `users/${uid}/favorites/${key}`;
+  const base = sanitizeTrackPayload(track);
+  await upsertScopedDoc(
+    path,
+    { ownerId: uid, ...base },
+    {
+      title: base.title,
+      artist: base.artist,
+      album: base.album,
+      coverUrl: base.coverUrl,
+      externalUrl: base.externalUrl,
+      previewUrl: base.previewUrl,
+      releaseDate: base.releaseDate,
+      durationMs: base.durationMs,
+      trackType: base.trackType,
+    },
+  );
+}
+
+export async function syncFavoriteDelete(uid: string, trackId: string): Promise<void> {
+  if (!canSyncCloud(uid)) return;
+  const path = `users/${uid}/favorites/${toSafeDocKey(trackId)}`;
+  try {
+    await deleteDoc(doc(db, path));
+    knownDocPaths.delete(path);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
+  }
+}
+
+export async function syncRecentUpsert(
+  uid: string,
+  entry: PlayedTrackEntry,
+): Promise<void> {
+  if (!canSyncCloud(uid)) return;
+  const path = `users/${uid}/recent/${toSafeDocKey(entry.track.id)}`;
+  const base = sanitizeTrackPayload(entry.track);
+  const playedAtIso = entry.playedAt.slice(0, 40);
+  await upsertScopedDoc(
+    path,
+    { ownerId: uid, ...base, playedAtIso },
+    {
+      title: base.title,
+      artist: base.artist,
+      album: base.album,
+      coverUrl: base.coverUrl,
+      externalUrl: base.externalUrl,
+      previewUrl: base.previewUrl,
+      releaseDate: base.releaseDate,
+      durationMs: base.durationMs,
+      trackType: base.trackType,
+      playedAtIso,
+    },
+  );
+}
+
+export async function syncPlaylistUpsert(uid: string, playlist: Playlist): Promise<void> {
+  if (!canSyncCloud(uid)) return;
+  const safePlId = toSafeDocKey(playlist.id);
+  const path = `users/${uid}/playlists/${safePlId}`;
+  const name = playlist.name.trim().slice(0, 120) || 'Playlist';
+  await upsertScopedDoc(
+    path,
+    {
+      ownerId: uid,
+      playlistId: safePlId,
+      name,
+      createdAtIso: playlist.createdAt.slice(0, 40),
+    },
+    { name },
+  );
+}
+
+export async function syncPlaylistDelete(uid: string, playlistId: string): Promise<void> {
+  if (!canSyncCloud(uid)) return;
+  const safePlId = toSafeDocKey(playlistId);
+  const path = `users/${uid}/playlists/${safePlId}`;
+  try {
+    await deleteDoc(doc(db, path));
+    knownDocPaths.delete(path);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
+  }
+}
+
+export async function syncPlaylistTrackUpsert(
+  uid: string,
+  playlist: Playlist,
+  track: TrackItem,
+): Promise<void> {
+  if (!canSyncCloud(uid)) return;
+  const safePlId = toSafeDocKey(playlist.id);
+  await syncPlaylistUpsert(uid, playlist);
+  const path = `users/${uid}/playlists/${safePlId}/tracks/${toSafeDocKey(track.id)}`;
+  const base = sanitizeTrackPayload(track);
+  await upsertScopedDoc(
+    path,
+    { ownerId: uid, ...base },
+    {
+      title: base.title,
+      artist: base.artist,
+      album: base.album,
+      coverUrl: base.coverUrl,
+      externalUrl: base.externalUrl,
+      previewUrl: base.previewUrl,
+      releaseDate: base.releaseDate,
+      durationMs: base.durationMs,
+      trackType: base.trackType,
+    },
+  );
+}
+
+export async function syncPlaylistTrackDelete(
+  uid: string,
+  playlistId: string,
+  trackId: string,
+): Promise<void> {
+  if (!canSyncCloud(uid)) return;
+  const safePlId = toSafeDocKey(playlistId);
+  const path = `users/${uid}/playlists/${safePlId}/tracks/${toSafeDocKey(trackId)}`;
+  try {
+    await deleteDoc(doc(db, path));
+    knownDocPaths.delete(path);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
+  }
+}
+
+export async function syncBehaviorUpsert(
+  uid: string,
+  stat: TrackBehaviorStat,
+): Promise<void> {
+  if (!canSyncCloud(uid)) return;
+  const path = `users/${uid}/behavior/${toSafeDocKey(stat.track.id)}`;
+  const base = sanitizeTrackPayload(stat.track);
+  const fields = {
+    title: base.title,
+    artist: base.artist,
+    album: base.album,
+    coverUrl: base.coverUrl,
+    externalUrl: base.externalUrl,
+    previewUrl: base.previewUrl,
+    releaseDate: base.releaseDate,
+    durationMs: base.durationMs,
+    trackType: base.trackType,
+    playCount: Math.max(0, Math.min(1_000_000, Math.round(stat.playCount))),
+    totalListenMs: Math.max(0, Math.min(100_000_000_000, Math.round(stat.totalListenMs))),
+    skipCount: Math.max(0, Math.min(1_000_000, Math.round(stat.skipCount))),
+    repeatCount: Math.max(0, Math.min(1_000_000, Math.round(stat.repeatCount))),
+    lastPlayedAtIso: stat.lastPlayedAt.slice(0, 40),
+    lastSkippedAtIso: stat.lastSkippedAt ? stat.lastSkippedAt.slice(0, 40) : null,
+  };
+  await upsertScopedDoc(
+    path,
+    { ownerId: uid, ...base, ...fields },
+    fields,
+  );
+}
+
+export async function syncSwipeUpsert(uid: string, entry: SwipeEntry): Promise<void> {
+  if (!canSyncCloud(uid)) return;
+  const path = `users/${uid}/swipes/${toSafeDocKey(entry.track.id)}`;
+  const base = sanitizeTrackPayload(entry.track);
+  const fields = {
+    title: base.title,
+    artist: base.artist,
+    album: base.album,
+    coverUrl: base.coverUrl,
+    externalUrl: base.externalUrl,
+    previewUrl: base.previewUrl,
+    releaseDate: base.releaseDate,
+    durationMs: base.durationMs,
+    trackType: base.trackType,
+    verdict: entry.verdict,
+    swipedAtIso: entry.swipedAt.slice(0, 40),
+  };
+  await upsertScopedDoc(
+    path,
+    { ownerId: uid, ...base, ...fields },
+    fields,
+  );
+}
+
+export async function syncSwipeDelete(uid: string, trackId: string): Promise<void> {
+  if (!canSyncCloud(uid)) return;
+  const path = `users/${uid}/swipes/${toSafeDocKey(trackId)}`;
+  try {
+    await deleteDoc(doc(db, path));
+    knownDocPaths.delete(path);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
   }
 }

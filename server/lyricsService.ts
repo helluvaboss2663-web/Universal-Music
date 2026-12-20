@@ -19,10 +19,11 @@ export interface LyricsResult {
   title: string;
   artist: string;
   geniusUrl: string;
+  candidateId?: number;
   lines: LyricLine[];
 }
 
-interface LrcLibItem {
+export interface LrcLibItem {
   id?: number;
   name?: string;
   trackName?: string;
@@ -260,36 +261,185 @@ async function resolveGeniusUrl(title: string, artist: string): Promise<string> 
   return fallback;
 }
 
+const VERSION_MODIFIERS = [
+  'remix',
+  'sped up',
+  'slowed',
+  'reverb',
+  'nightcore',
+  'live',
+  'acoustic',
+  'karaoke',
+  'cover',
+  'instrumental',
+  'tribute',
+  '8d audio',
+];
+
 function scoreCandidate(
   item: LrcLibItem,
   targetTitle: string,
   targetArtist: string,
   targetDurationSec?: number,
+  targetAlbum?: string,
 ): number {
-  const t = (item.trackName || item.name || '').toLowerCase();
-  const a = (item.artistName || '').toLowerCase();
-  const nt = targetTitle.toLowerCase();
-  const na = targetArtist.toLowerCase();
+  const rawTitle = (item.trackName || item.name || '').toLowerCase();
+  const rawArtist = (item.artistName || '').toLowerCase();
+  const t = cleanQueryPart(rawTitle).toLowerCase();
+  const a = cleanQueryPart(rawArtist.split(/,|&|\//)[0] || rawArtist).toLowerCase();
+  const nt = cleanQueryPart(targetTitle).toLowerCase();
+  const na = cleanQueryPart(targetArtist.split(/,|&|\//)[0] || targetArtist).toLowerCase();
 
   let score = 0;
-  if (t === nt) score += 50;
-  else if (t.includes(nt) || nt.includes(t)) score += 25;
+  if (t === nt) score += 60;
+  else if (t.includes(nt) || nt.includes(t)) score += 28;
+  else score -= 35;
 
-  if (a === na) score += 45;
-  else if (a.includes(na) || na.includes(a)) score += 22;
+  if (a === na) score += 55;
+  else if (rawArtist.includes(na) || na.includes(a)) score += 24;
+  else score -= 35;
+
+  // Heavy penalty for version mismatches (e.g., remix/sped-up/cover/karaoke when target is original)
+  const targetLower = targetTitle.toLowerCase();
+  for (const mod of VERSION_MODIFIERS) {
+    const inCandidate = rawTitle.includes(mod);
+    const inTarget = targetLower.includes(mod);
+    if (inCandidate && !inTarget) score -= 42;
+    else if (!inCandidate && inTarget) score -= 28;
+  }
+
+  if (targetAlbum && item.albumName) {
+    const al = item.albumName.toLowerCase();
+    const tal = targetAlbum.toLowerCase();
+    if (al === tal) score += 16;
+    else if (al.includes(tal) || tal.includes(al)) score += 8;
+  }
 
   if (targetDurationSec && item.duration) {
     const diff = Math.abs(item.duration - targetDurationSec);
-    if (diff <= 3) score += 20;
-    else if (diff <= 10) score += 8;
-    else if (diff > 30) score -= 20;
+    if (diff <= 2) score += 26;
+    else if (diff <= 5) score += 18;
+    else if (diff <= 12) score += 6;
+    else if (diff > 45) score -= 60;
+    else if (diff > 20) score -= 32;
   }
 
-  if (item.lyricsfile && item.hasWordSync) score += 40;
-  if (item.syncedLyrics) score += 25;
-  if (item.plainLyrics) score += 5;
+  // Keep sync format as a tie-breaker so a wrong version never beats the real track
+  if (item.lyricsfile && item.hasWordSync) score += 18;
+  if (item.syncedLyrics) score += 14;
+  if (item.plainLyrics) score += 4;
 
   return score;
+}
+
+export function buildLyricsResultFromCandidate(
+  item: LrcLibItem,
+  fallbackTitle: string,
+  fallbackArtist: string,
+  geniusUrl: string,
+): LyricsResult | null {
+  if (item.instrumental) {
+    return {
+      found: true,
+      instrumental: true,
+      syncMode: 'none',
+      source: 'lrclib',
+      title: item.trackName || fallbackTitle,
+      artist: item.artistName || fallbackArtist,
+      geniusUrl,
+      candidateId: item.id,
+      lines: [],
+    };
+  }
+  if (item.lyricsfile) {
+    const wordLines = parseLyricsFileYaml(item.lyricsfile);
+    if (wordLines.length > 0) {
+      const hasWords = wordLines.some((l) => l.words && l.words.length > 0);
+      return {
+        found: true,
+        instrumental: false,
+        syncMode: hasWords ? 'word' : 'line',
+        source: 'lrclib',
+        title: item.trackName || fallbackTitle,
+        artist: item.artistName || fallbackArtist,
+        geniusUrl,
+        candidateId: item.id,
+        lines: wordLines,
+      };
+    }
+  }
+  if (item.syncedLyrics) {
+    const syncedLines = parseSyncedLrc(item.syncedLyrics);
+    if (syncedLines.length > 0) {
+      return {
+        found: true,
+        instrumental: false,
+        syncMode: 'line',
+        source: 'lrclib',
+        title: item.trackName || fallbackTitle,
+        artist: item.artistName || fallbackArtist,
+        geniusUrl,
+        candidateId: item.id,
+        lines: syncedLines,
+      };
+    }
+  }
+  if (item.plainLyrics) {
+    const plainLines = parsePlainLyrics(item.plainLyrics);
+    if (plainLines.length > 0) {
+      return {
+        found: true,
+        instrumental: false,
+        syncMode: 'plain',
+        source: 'lrclib',
+        title: item.trackName || fallbackTitle,
+        artist: item.artistName || fallbackArtist,
+        geniusUrl,
+        candidateId: item.id,
+        lines: plainLines,
+      };
+    }
+  }
+  return null;
+}
+
+export async function fetchLyricsCandidates(params: {
+  title: string;
+  artist: string;
+  album?: string;
+  durationMs?: number;
+}): Promise<{ candidates: LrcLibItem[]; geniusUrl: string }> {
+  const cleanTitle = cleanQueryPart(params.title);
+  const primaryArtist = cleanQueryPart(params.artist.split(/,|&|\//)[0] || params.artist);
+  const durationSec =
+    params.durationMs && params.durationMs > 0 ? Math.round(params.durationMs / 1000) : undefined;
+  const geniusUrlPromise = resolveGeniusUrl(cleanTitle, primaryArtist);
+
+  let candidates: LrcLibItem[] = [];
+  try {
+    const searchUrl = new URL('https://lrclib.net/api/search');
+    searchUrl.searchParams.set('q', `${primaryArtist} ${cleanTitle}`.trim());
+    const resp = await fetch(searchUrl.toString(), {
+      headers: { 'User-Agent': 'UniversalMusic/1.0' },
+      signal: AbortSignal.timeout(4500),
+    });
+    if (resp.ok) {
+      const list = (await resp.json()) as LrcLibItem[];
+      if (Array.isArray(list)) {
+        candidates = [...list]
+          .sort(
+            (a, b) =>
+              scoreCandidate(b, params.title, params.artist, durationSec, params.album) -
+              scoreCandidate(a, params.title, params.artist, durationSec, params.album),
+          )
+          .slice(0, 8);
+      }
+    }
+  } catch {
+    // Ignore search failure
+  }
+
+  return { candidates, geniusUrl: await geniusUrlPromise };
 }
 
 export async function fetchTrackLyrics(params: {
@@ -345,19 +495,20 @@ export async function fetchTrackLyrics(params: {
       if (resp.ok) {
         const list = (await resp.json()) as LrcLibItem[];
         if (Array.isArray(list) && list.length > 0) {
-          const sorted = [...list].sort(
-            (a, b) =>
-              scoreCandidate(b, cleanTitle, primaryArtist, durationSec) -
-              scoreCandidate(a, cleanTitle, primaryArtist, durationSec),
-          );
-          const top = sorted[0];
-          if (
-            !bestItem ||
-            scoreCandidate(top, cleanTitle, primaryArtist, durationSec) >
-              scoreCandidate(bestItem, cleanTitle, primaryArtist, durationSec)
-          ) {
-            bestItem = top;
-          }
+        const sorted = [...list].sort(
+          (a, b) =>
+            scoreCandidate(b, params.title, params.artist, durationSec, params.album) -
+            scoreCandidate(a, params.title, params.artist, durationSec, params.album),
+        );
+        const top = sorted[0];
+        if (
+          top &&
+          (!bestItem ||
+            scoreCandidate(top, params.title, params.artist, durationSec, params.album) >
+              scoreCandidate(bestItem, params.title, params.artist, durationSec, params.album))
+        ) {
+          bestItem = top;
+        }
         }
       }
     } catch {
@@ -368,74 +519,15 @@ export async function fetchTrackLyrics(params: {
   const geniusUrl = await geniusUrlPromise;
 
   if (bestItem) {
-    if (bestItem.instrumental) {
-      const result: LyricsResult = {
-        found: true,
-        instrumental: true,
-        syncMode: 'none',
-        source: 'lrclib',
-        title: bestItem.trackName || params.title,
-        artist: bestItem.artistName || params.artist,
-        geniusUrl,
-        lines: [],
-      };
-      lyricsCache.set(cacheKey, { expiresAt: Date.now() + 10 * 60_000, data: result });
-      return result;
-    }
-
-    if (bestItem.lyricsfile) {
-      const wordLines = parseLyricsFileYaml(bestItem.lyricsfile);
-      if (wordLines.length > 0) {
-        const hasWords = wordLines.some((l) => l.words && l.words.length > 0);
-        const result: LyricsResult = {
-          found: true,
-          instrumental: false,
-          syncMode: hasWords ? 'word' : 'line',
-          source: 'lrclib',
-          title: bestItem.trackName || params.title,
-          artist: bestItem.artistName || params.artist,
-          geniusUrl,
-          lines: wordLines,
-        };
-        lyricsCache.set(cacheKey, { expiresAt: Date.now() + 10 * 60_000, data: result });
-        return result;
-      }
-    }
-
-    if (bestItem.syncedLyrics) {
-      const syncedLines = parseSyncedLrc(bestItem.syncedLyrics);
-      if (syncedLines.length > 0) {
-        const result: LyricsResult = {
-          found: true,
-          instrumental: false,
-          syncMode: 'line',
-          source: 'lrclib',
-          title: bestItem.trackName || params.title,
-          artist: bestItem.artistName || params.artist,
-          geniusUrl,
-          lines: syncedLines,
-        };
-        lyricsCache.set(cacheKey, { expiresAt: Date.now() + 10 * 60_000, data: result });
-        return result;
-      }
-    }
-
-    if (bestItem.plainLyrics) {
-      const plainLines = parsePlainLyrics(bestItem.plainLyrics);
-      if (plainLines.length > 0) {
-        const result: LyricsResult = {
-          found: true,
-          instrumental: false,
-          syncMode: 'plain',
-          source: 'lrclib',
-          title: bestItem.trackName || params.title,
-          artist: bestItem.artistName || params.artist,
-          geniusUrl,
-          lines: plainLines,
-        };
-        lyricsCache.set(cacheKey, { expiresAt: Date.now() + 10 * 60_000, data: result });
-        return result;
-      }
+    const built = buildLyricsResultFromCandidate(
+      bestItem,
+      params.title,
+      params.artist,
+      geniusUrl,
+    );
+    if (built) {
+      lyricsCache.set(cacheKey, { expiresAt: Date.now() + 10 * 60_000, data: built });
+      return built;
     }
   }
 

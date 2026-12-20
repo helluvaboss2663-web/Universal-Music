@@ -63,12 +63,294 @@
         }
       },
       "required": ["uid", "email", "grantedBy", "createdAt"]
+    },
+    "UserTrackRecord": {
+      "title": "UserTrackRecord",
+      "description": "A favorited or recently played track synced under a user's UID",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "trackId": {
+          "type": "string",
+          "maxLength": 240
+        },
+        "platform": {
+          "type": "string",
+          "enum": ["apple-music", "spotify", "soundcloud", "youtube-music", "deezer", "tidal"]
+        },
+        "title": {
+          "type": "string",
+          "maxLength": 260
+        },
+        "artist": {
+          "type": "string",
+          "maxLength": 260
+        },
+        "album": {
+          "type": "string",
+          "maxLength": 260
+        },
+        "coverUrl": {
+          "type": "string",
+          "maxLength": 1000
+        },
+        "externalUrl": {
+          "type": "string",
+          "maxLength": 1000
+        },
+        "previewUrl": {
+          "type": "string",
+          "maxLength": 1000
+        },
+        "releaseDate": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "durationMs": {
+          "type": "number"
+        },
+        "trackType": {
+          "type": "string",
+          "enum": ["song", "album", "artist"]
+        },
+        "playedAtIso": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "trackId", "platform", "title", "artist", "album", "externalUrl", "trackType", "createdAt", "updatedAt"]
+    },
+    "UserPlaylist": {
+      "title": "UserPlaylist",
+      "description": "User playlist metadata owned by a specific UID",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "playlistId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "createdAtIso": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "playlistId", "name", "createdAtIso", "createdAt", "updatedAt"]
+    },
+    "UserTrackBehavior": {
+      "title": "UserTrackBehavior",
+      "description": "Per-user listening, skip, and repeat behavior telemetry per song",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "trackId": {
+          "type": "string",
+          "maxLength": 240
+        },
+        "platform": {
+          "type": "string",
+          "enum": ["apple-music", "spotify", "soundcloud", "youtube-music", "deezer", "tidal"]
+        },
+        "title": {
+          "type": "string",
+          "maxLength": 260
+        },
+        "artist": {
+          "type": "string",
+          "maxLength": 260
+        },
+        "album": {
+          "type": "string",
+          "maxLength": 260
+        },
+        "coverUrl": {
+          "type": "string",
+          "maxLength": 1000
+        },
+        "externalUrl": {
+          "type": "string",
+          "maxLength": 1000
+        },
+        "previewUrl": {
+          "type": "string",
+          "maxLength": 1000
+        },
+        "releaseDate": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "durationMs": {
+          "type": "number"
+        },
+        "trackType": {
+          "type": "string",
+          "enum": ["song", "album", "artist"]
+        },
+        "playCount": {
+          "type": "number"
+        },
+        "totalListenMs": {
+          "type": "number"
+        },
+        "skipCount": {
+          "type": "number"
+        },
+        "repeatCount": {
+          "type": "number"
+        },
+        "lastPlayedAtIso": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "lastSkippedAtIso": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "trackId", "platform", "title", "artist", "album", "externalUrl", "trackType", "playCount", "totalListenMs", "skipCount", "repeatCount", "lastPlayedAtIso", "createdAt", "updatedAt"]
+    },
+    "UserSwipe": {
+      "title": "UserSwipe",
+      "description": "Hate or Love swipe verdict saved per user and track",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "trackId": {
+          "type": "string",
+          "maxLength": 240
+        },
+        "platform": {
+          "type": "string",
+          "enum": ["apple-music", "spotify", "soundcloud", "youtube-music", "deezer", "tidal"]
+        },
+        "title": {
+          "type": "string",
+          "maxLength": 260
+        },
+        "artist": {
+          "type": "string",
+          "maxLength": 260
+        },
+        "album": {
+          "type": "string",
+          "maxLength": 260
+        },
+        "coverUrl": {
+          "type": "string",
+          "maxLength": 1000
+        },
+        "externalUrl": {
+          "type": "string",
+          "maxLength": 1000
+        },
+        "previewUrl": {
+          "type": "string",
+          "maxLength": 1000
+        },
+        "releaseDate": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "durationMs": {
+          "type": "number"
+        },
+        "trackType": {
+          "type": "string",
+          "enum": ["song", "album", "artist"]
+        },
+        "verdict": {
+          "type": "string",
+          "enum": ["love", "hate"]
+        },
+        "swipedAtIso": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "trackId", "platform", "title", "artist", "album", "externalUrl", "trackType", "verdict", "swipedAtIso", "createdAt", "updatedAt"]
     }
   },
   "firestore": {
     "/users/{userId}": {
       "schema": { "$ref": "#/entities/UserProfile" },
       "description": "Private user account profile and admin view preference"
+    },
+    "/users/{userId}/favorites/{docKey}": {
+      "schema": { "$ref": "#/entities/UserTrackRecord" },
+      "description": "User liked/favorite tracks synced across devices"
+    },
+    "/users/{userId}/recent/{docKey}": {
+      "schema": { "$ref": "#/entities/UserTrackRecord" },
+      "description": "User recently played history synced across devices"
+    },
+    "/users/{userId}/playlists/{playlistId}": {
+      "schema": { "$ref": "#/entities/UserPlaylist" },
+      "description": "User playlist metadata owned by the account"
+    },
+    "/users/{userId}/playlists/{playlistId}/tracks/{docKey}": {
+      "schema": { "$ref": "#/entities/UserTrackRecord" },
+      "description": "Tracks belonging to a specific user playlist"
+    },
+    "/users/{userId}/behavior/{docKey}": {
+      "schema": { "$ref": "#/entities/UserTrackBehavior" },
+      "description": "Per-user listening frequency, skip count, and repeat behavior per track"
+    },
+    "/users/{userId}/swipes/{docKey}": {
+      "schema": { "$ref": "#/entities/UserSwipe" },
+      "description": "Per-user Hate or Love swipe verdicts"
     },
     "/admins/{adminUid}": {
       "schema": { "$ref": "#/entities/AdminGrant" },
