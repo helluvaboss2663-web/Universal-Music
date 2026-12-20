@@ -512,9 +512,22 @@ export function SettingsView({
             {authError && (
               <div
                 role="alert"
-                className="p-3 um-radius-sm bg-rose-500/10 border border-rose-500/35 text-xs text-rose-300"
+                className="p-3 um-radius-sm bg-rose-500/10 border border-rose-500/35 text-xs text-rose-300 space-y-2"
               >
-                {authError}
+                <p className="leading-relaxed">{authError}</p>
+                {(authError.includes('Email/Password') ||
+                  authError.includes('Safelist client IDs')) && (
+                  <a
+                    href="https://console.firebase.google.com/project/polar-cider-43x0l/authentication/providers"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1 font-medium text-rose-200 underline underline-offset-2 hover:text-white"
+                  >
+                    {lang === 'de'
+                      ? 'Firebase Console öffnen (Sign-in method)'
+                      : 'Open Firebase Console (Sign-in method)'}
+                  </a>
+                )}
               </div>
             )}
 

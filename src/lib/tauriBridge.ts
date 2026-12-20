@@ -699,9 +699,10 @@ export function installTauriApiBridge(): void {
     }
 
     const isVersionCheck = parsed.pathname === '/api/app/version';
+    const isGoogleSignIn = parsed.pathname.startsWith('/api/auth/google-signin/');
 
-    // Always allow /api/app/version to reach the live server so update checks never get stuck offline
-    if (!isVersionCheck && Date.now() < backendOfflineUntil) {
+    // Always allow /api/app/version and desktop Google sign-in calls to reach the live server
+    if (!isVersionCheck && !isGoogleSignIn && Date.now() < backendOfflineUntil) {
       return handleLocalApiFallback(nativeFetch, parsed, init);
     }
 
@@ -712,18 +713,22 @@ export function installTauriApiBridge(): void {
         credentials: init?.credentials ?? 'include',
       });
       const contentType = (resp.headers.get('content-type') || '').toLowerCase();
+      if (isGoogleSignIn && contentType.includes('application/json')) {
+        if (resp.ok) backendOfflineUntil = 0;
+        return resp;
+      }
       if (resp.ok && contentType.includes('application/json')) {
         backendOfflineUntil = 0;
         return resp;
       }
-      if (!isVersionCheck) {
+      if (!isVersionCheck && !isGoogleSignIn) {
         backendOfflineUntil = Date.now() + 120_000;
       }
     } catch (err) {
       if (init?.signal?.aborted) {
         throw err;
       }
-      if (!isVersionCheck) {
+      if (!isVersionCheck && !isGoogleSignIn) {
         backendOfflineUntil = Date.now() + 120_000;
       }
     }

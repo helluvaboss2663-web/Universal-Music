@@ -2,7 +2,13 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 
-export type OAuthProviderId = 'spotify' | 'soundcloud' | 'youtube' | 'deezer' | 'tidal';
+export type OAuthProviderId =
+  | 'spotify'
+  | 'soundcloud'
+  | 'youtube'
+  | 'deezer'
+  | 'tidal'
+  | 'google-signin';
 
 const STATE_TTL_MS = 10 * 60 * 1000;
 const MAX_PENDING_STATES = 1000;
@@ -37,6 +43,14 @@ interface PendingPairEntry {
   expiresAt: number;
 }
 
+interface PendingGoogleSignInPair {
+  status: 'pending' | 'ready' | 'error';
+  idToken?: string;
+  clientId?: string;
+  error?: string;
+  expiresAt: number;
+}
+
 export interface ProviderTokenRecord {
   accessToken: string;
   refreshToken?: string;
@@ -67,6 +81,7 @@ const globalStore = globalThis as typeof globalThis & {
   __umOauthSessions?: Map<string, SessionEntry>;
   __umOauthPendingClaims?: Map<string, PendingClaimEntry>;
   __umOauthPendingPairs?: Map<string, PendingPairEntry>;
+  __umGoogleSignInPairs?: Map<string, PendingGoogleSignInPair>;
   __umOauthSessionsLoaded?: boolean;
   __umOauthPersistFn?: ((sessionId: string, entry: SessionEntry | null) => void) | null;
   __umOauthLoadFn?: ((sessionId: string) => Promise<SessionEntry | null>) | null;
@@ -76,6 +91,7 @@ const pendingStates = (globalStore.__umOauthPendingStates ??= new Map());
 const sessions = (globalStore.__umOauthSessions ??= new Map());
 const pendingClaims = (globalStore.__umOauthPendingClaims ??= new Map());
 const pendingPairs = (globalStore.__umOauthPendingPairs ??= new Map());
+const googleSignInPairs = (globalStore.__umGoogleSignInPairs ??= new Map());
 
 const SESSION_STORE_DIR = path.resolve(process.cwd(), '.um-sessions');
 const SESSION_STORE_FILE = path.join(SESSION_STORE_DIR, 'sessions.enc');
@@ -367,6 +383,81 @@ export function pollOAuthPair(
   return { state: 'error', error: entry.error || 'Anmeldung fehlgeschlagen' };
 }
 
+function pruneGoogleSignInPairs(): void {
+  const now = Date.now();
+  for (const [key, entry] of googleSignInPairs.entries()) {
+    if (entry.expiresAt <= now) googleSignInPairs.delete(key);
+  }
+  while (googleSignInPairs.size >= MAX_PENDING_PAIRS) {
+    const oldest = googleSignInPairs.keys().next().value;
+    if (!oldest) break;
+    googleSignInPairs.delete(oldest);
+  }
+}
+
+export function registerGoogleSignInPair(pairId: string | undefined): string | undefined {
+  if (!isValidPairId(pairId)) return undefined;
+  pruneGoogleSignInPairs();
+  const hash = sha256Hex(pairId);
+  googleSignInPairs.set(hash, {
+    status: 'pending',
+    expiresAt: Date.now() + PAIR_TTL_MS,
+  });
+  return hash;
+}
+
+export function fulfillGoogleSignInSuccess(
+  pairIdHash: string | undefined,
+  idToken: string,
+  clientId: string,
+): void {
+  if (!pairIdHash) return;
+  pruneGoogleSignInPairs();
+  googleSignInPairs.set(pairIdHash, {
+    status: 'ready',
+    idToken,
+    clientId,
+    expiresAt: Date.now() + CLAIM_TTL_MS,
+  });
+}
+
+export function fulfillGoogleSignInError(
+  pairIdHash: string | undefined,
+  errorMessage: string,
+): void {
+  if (!pairIdHash) return;
+  pruneGoogleSignInPairs();
+  googleSignInPairs.set(pairIdHash, {
+    status: 'error',
+    error: errorMessage,
+    expiresAt: Date.now() + CLAIM_TTL_MS,
+  });
+}
+
+export function pollGoogleSignInPair(
+  pairId: string | undefined,
+):
+  | { state: 'missing' }
+  | { state: 'pending' }
+  | { state: 'error'; error: string }
+  | { state: 'ready'; idToken: string; clientId: string } {
+  if (!isValidPairId(pairId)) return { state: 'missing' };
+  const hash = sha256Hex(pairId);
+  const entry = googleSignInPairs.get(hash);
+  if (!entry || entry.expiresAt <= Date.now()) {
+    if (entry) googleSignInPairs.delete(hash);
+    return { state: 'missing' };
+  }
+  if (entry.status === 'pending') {
+    return { state: 'pending' };
+  }
+  googleSignInPairs.delete(hash); // Single-use memory-only token delivery
+  if (entry.status === 'ready' && entry.idToken && entry.clientId) {
+    return { state: 'ready', idToken: entry.idToken, clientId: entry.clientId };
+  }
+  return { state: 'error', error: entry.error || 'Google-Anmeldung fehlgeschlagen' };
+}
+
 export function generatePkcePair(): { codeVerifier: string; codeChallenge: string } {
   const codeVerifier = crypto.randomBytes(48).toString('base64url');
   const codeChallenge = crypto
@@ -612,7 +703,9 @@ export function renderOAuthCallbackHtml(
 
   const statusText = success
     ? isDesktop
-      ? 'Erfolgreich verbunden! Du kannst dieses Browser-Tab jetzt schließen und zur Universal Music Desktop-App zurückkehren.'
+      ? provider === 'google-signin'
+        ? 'Erfolgreich mit Google angemeldet! Du kannst dieses Browser-Tab jetzt schließen und zur Universal Music Desktop-App zurückkehren.'
+        : 'Erfolgreich verbunden! Du kannst dieses Browser-Tab jetzt schließen und zur Universal Music Desktop-App zurückkehren.'
       : 'Verbindung erfolgreich. Dieses Fenster schließt sich automatisch.'
     : 'Anmeldung fehlgeschlagen. Du kannst dieses Fenster schließen und es erneut versuchen.';
 

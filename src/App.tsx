@@ -62,6 +62,7 @@ import { BOOST_OFF_GAIN, FLAT_EQ_BANDS, UmAudioEngine, normalizeEqBands } from '
 import { SpotifySdkController, extractSpotifyTrackUri } from './lib/spotifySdk';
 import { YouTubePlayerController, extractYouTubeVideoId } from './lib/youtubePlayer';
 import { getCopy } from './lib/i18n';
+import { isTauriDesktop } from './lib/tauriBridge';
 import {
   ALL_PLATFORM_IDS,
   DEFAULT_APPEARANCE,
@@ -802,12 +803,57 @@ export default function App() {
         typeof err === 'object' && err !== null && 'code' in err
           ? String((err as { code?: unknown }).code || '')
           : '';
+      const clientId =
+        typeof err === 'object' && err !== null && 'clientId' in err
+          ? String((err as { clientId?: unknown }).clientId || '')
+          : '';
       const msg = err instanceof Error ? err.message : '';
       const combined = `${code} ${msg}`;
       if (
         combined.includes('popup-closed-by-user') ||
         combined.includes('cancelled-popup-request')
       ) {
+        return;
+      }
+      if (combined.includes('google-audience-mismatch')) {
+        const idHint = clientId ? ` („${clientId}“)` : '';
+        setAuthError(
+          lang === 'de'
+            ? `Google-Konto bestätigt, aber Firebase Auth muss die OAuth Client-ID${idHint} noch freigeben: Firebase Console → Authentication → Sign-in method → Google → Web SDK configuration → Safelist client IDs.`
+            : `Google account verified, but Firebase Auth needs the OAuth Client ID${idHint} safelisted under Authentication → Sign-in method → Google → Web SDK configuration → Safelist client IDs.`,
+        );
+        return;
+      }
+      if (combined.includes('google-signin-unconfigured')) {
+        setAuthError(
+          lang === 'de'
+            ? 'Die Desktop-Google-Anmeldung ist auf dem Live-Server noch nicht veröffentlicht. Bitte veröffentliche die Web-App einmal und versuche es erneut.'
+            : 'Desktop Google sign-in is not live on the server yet. Please publish the web app and try again.',
+        );
+        return;
+      }
+      if (combined.includes('google-signin-timeout')) {
+        setAuthError(
+          lang === 'de'
+            ? 'Die Google-Anmeldung im Browser hat zu lange gedauert oder wurde abgebrochen. Bitte versuche es erneut.'
+            : 'Google sign-in in the browser timed out or was cancelled. Please try again.',
+        );
+        return;
+      }
+      if (combined.includes('tauri-open-url-failed')) {
+        setAuthError(
+          lang === 'de'
+            ? 'Standard-Browser konnte nicht geöffnet werden. Bitte aktualisiere die Desktop-App auf v1.0.7 und versuche es erneut.'
+            : 'Could not open the system browser. Please update the desktop app to v1.0.7 and try again.',
+        );
+        return;
+      }
+      if (combined.includes('google-signin-server-error')) {
+        setAuthError(
+          lang === 'de'
+            ? `Google-Anmeldung fehlgeschlagen: ${msg}`
+            : `Google sign-in failed: ${msg}`,
+        );
         return;
       }
       if (combined.includes('unauthorized-domain')) {
@@ -821,9 +867,13 @@ export default function App() {
       }
       if (combined.includes('popup-blocked')) {
         setAuthError(
-          lang === 'de'
-            ? 'Anmelde-Popup wurde blockiert. Bitte Popups erlauben und erneut versuchen.'
-            : 'Sign-in popup was blocked. Please allow popups and try again.',
+          isTauriDesktop()
+            ? lang === 'de'
+              ? 'Google-Popups werden in dieser Desktop-App blockiert. Bitte installiere die aktuelle Desktop-App v1.0.7, damit die Anmeldung automatisch im Standard-Browser läuft.'
+              : 'Google popups are blocked in this desktop app. Please update to v1.0.7 to sign in via your system browser.'
+            : lang === 'de'
+              ? 'Anmelde-Popup wurde blockiert. Bitte Popups erlauben und erneut versuchen.'
+              : 'Sign-in popup was blocked. Please allow popups and try again.',
         );
         return;
       }
@@ -833,8 +883,8 @@ export default function App() {
       ) {
         setAuthError(
           lang === 'de'
-            ? 'Google-Popup wird in dieser Desktop-Umgebung nicht unterstützt. Bitte nutze die Anmeldung im Browser über die veröffentlichte Web-App.'
-            : 'Google popup sign-in is not supported in this desktop environment. Please sign in via the published web app in your browser.',
+            ? 'Google-Popup wird in dieser Desktop-Umgebung nicht unterstützt. Bitte aktualisiere auf v1.0.7 oder nutze die Anmeldung im Browser.'
+            : 'Google popup sign-in is not supported in this desktop environment. Please update to v1.0.7 or sign in via the browser.',
         );
         return;
       }

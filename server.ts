@@ -19,6 +19,8 @@ import {
   decryptSessionPayload,
   deleteProviderToken,
   encryptSessionPayload,
+  fulfillGoogleSignInError,
+  fulfillGoogleSignInSuccess,
   fulfillOAuthPairError,
   fulfillOAuthPairSuccess,
   generatePkcePair,
@@ -30,7 +32,9 @@ import {
   hydrateSessionIfMissing,
   isAllowedRequestOrigin,
   mergeOrKeepSession,
+  pollGoogleSignInPair,
   pollOAuthPair,
+  registerGoogleSignInPair,
   registerOAuthPair,
   renderOAuthCallbackHtml,
   saveProviderToken,
@@ -567,6 +571,93 @@ function buildOAuthStartUrl(
   return { url: `https://login.tidal.com/authorize?${params.toString()}`, nonce };
 }
 
+function getGoogleSignInOAuthConfig(): { clientId: string; clientSecret: string } | null {
+  const clientId = (process.env['GOOGLE_CLIENT_ID'] || process.env['YOUTUBE_CLIENT_ID'] || '').trim();
+  const clientSecret = (
+    process.env['GOOGLE_CLIENT_SECRET'] ||
+    process.env['YOUTUBE_CLIENT_SECRET'] ||
+    ''
+  ).trim();
+  if (!clientId || !clientSecret) return null;
+  return { clientId, clientSecret };
+}
+
+// 2. Desktop system-browser Google Sign-In pairing endpoints (must precede /api/auth/:provider/start)
+app.get('/api/auth/google-signin/start', (req, res) => {
+  const isDesktop = req.query['desktop'] === '1';
+  const openerOrigin =
+    typeof req.query['opener'] === 'string' ? req.query['opener'] : undefined;
+  const pairId = typeof req.query['pair'] === 'string' ? req.query['pair'] : undefined;
+  const pairIdHash = registerGoogleSignInPair(pairId);
+
+  const cfg = getGoogleSignInOAuthConfig();
+  if (!cfg) {
+    const errorMsg =
+      'Google-OAuth ist auf dem Server noch nicht konfiguriert (YOUTUBE_CLIENT_ID / GOOGLE_CLIENT_ID fehlt).';
+    fulfillGoogleSignInError(pairIdHash, errorMsg);
+    res
+      .status(400)
+      .type('html')
+      .send(
+        renderOAuthCallbackHtml(false, 'google-signin', errorMsg, undefined, {
+          isDesktop,
+          openerOrigin,
+        }),
+      );
+    return;
+  }
+
+  const redirectUri = getRedirectUri('/auth/callback');
+  const { state, nonce } = createOAuthState('google-signin', undefined, {
+    pairIdHash,
+    isDesktop,
+    openerOrigin,
+  });
+
+  const params = new URLSearchParams({
+    response_type: 'code',
+    client_id: cfg.clientId,
+    redirect_uri: redirectUri,
+    scope: 'openid email profile',
+    prompt: 'select_account',
+    state,
+  });
+
+  res.cookie(STATE_COOKIE_NAME, nonce, {
+    ...STATE_COOKIE_OPTIONS,
+    maxAge: 10 * 60 * 1000,
+  });
+  res.redirect(302, `https://accounts.google.com/o/oauth2/v2/auth?${params.toString()}`);
+});
+
+app.post('/api/auth/google-signin/claim', (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  if (!isAllowedRequestOrigin(req.headers.origin, req.headers.host)) {
+    res.status(403).json({ error: 'Ungültiger Origin-Header' });
+    return;
+  }
+  const pairId = typeof req.body?.pairId === 'string' ? req.body.pairId : undefined;
+  const status = pollGoogleSignInPair(pairId);
+  if (status.state === 'pending') {
+    res.json({ ready: false });
+    return;
+  }
+  if (status.state === 'missing') {
+    res.json({ ready: false, missing: true });
+    return;
+  }
+  if (status.state === 'error') {
+    res.json({ ready: true, ok: false, error: status.error });
+    return;
+  }
+  res.json({
+    ready: true,
+    ok: true,
+    idToken: status.idToken,
+    clientId: status.clientId,
+  });
+});
+
 // 2a. Top-level popup redirect endpoint (sets CSRF cookie in the exact same first-party popup jar as /auth/callback)
 app.get('/api/auth/:provider/start', (req, res) => {
   const rawProvider = String(req.params.provider || '').toLowerCase();
@@ -644,7 +735,11 @@ app.get(['/auth/callback', '/auth/callback/'], async (req, res) => {
 
   const consumed = consumeOAuthState(state, stateNonce);
   if (error || !code || !consumed) {
-    fulfillOAuthPairError(consumed?.pairIdHash, error || 'Ungültiger OAuth-Status');
+    if (consumed?.provider === 'google-signin') {
+      fulfillGoogleSignInError(consumed.pairIdHash, error || 'Ungültiger OAuth-Status');
+    } else {
+      fulfillOAuthPairError(consumed?.pairIdHash, error || 'Ungültiger OAuth-Status');
+    }
     res
       .status(400)
       .type('html')
@@ -662,6 +757,61 @@ app.get(['/auth/callback', '/auth/callback/'], async (req, res) => {
 
   const { provider, codeVerifier, pairIdHash, isDesktop, openerOrigin } = consumed;
   const redirectUri = getRedirectUri('/auth/callback');
+
+  if (provider === 'google-signin') {
+    try {
+      const cfg = getGoogleSignInOAuthConfig();
+      if (!cfg) {
+        throw new Error('Google-OAuth ist auf dem Server nicht konfiguriert');
+      }
+      const tokenResp = await fetch('https://oauth2.googleapis.com/token', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/x-www-form-urlencoded',
+          Accept: 'application/json',
+        },
+        body: new URLSearchParams({
+          grant_type: 'authorization_code',
+          client_id: cfg.clientId,
+          client_secret: cfg.clientSecret,
+          code,
+          redirect_uri: redirectUri,
+        }),
+        signal: AbortSignal.timeout(10000),
+      });
+      const tokenData = (await tokenResp.json()) as {
+        id_token?: string;
+        error?: string;
+      };
+      if (!tokenResp.ok || !tokenData.id_token) {
+        throw new Error(tokenData.error || 'Google ID-Token konnte nicht abgerufen werden');
+      }
+      fulfillGoogleSignInSuccess(pairIdHash, tokenData.id_token, cfg.clientId);
+      res.type('html').send(
+        renderOAuthCallbackHtml(true, 'google-signin', undefined, undefined, {
+          isDesktop,
+          openerOrigin,
+        }),
+      );
+    } catch (err) {
+      const errMsg = err instanceof Error ? err.message : 'Google-Anmeldung fehlgeschlagen';
+      console.error('OAuth callback error (google-signin):', errMsg);
+      fulfillGoogleSignInError(pairIdHash, 'Google Token-Austausch fehlgeschlagen');
+      res
+        .status(500)
+        .type('html')
+        .send(
+          renderOAuthCallbackHtml(
+            false,
+            'google-signin',
+            'Google Token-Austausch fehlgeschlagen',
+            undefined,
+            { isDesktop, openerOrigin },
+          ),
+        );
+    }
+    return;
+  }
 
   try {
     const existingSid = req.cookies?.[SESSION_COOKIE_NAME] as string | undefined;

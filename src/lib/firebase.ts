@@ -10,6 +10,7 @@ import {
   sendEmailVerification,
   sendPasswordResetEmail,
   setPersistence,
+  signInWithCredential,
   signInWithEmailAndPassword,
   signInWithPopup,
   signInWithRedirect,
@@ -44,7 +45,7 @@ import type {
   TrackBehaviorStat,
   TrackItem,
 } from '../types';
-import { isTauriDesktop } from './tauriBridge';
+import { getApiOrigin, isTauriDesktop } from './tauriBridge';
 
 export const PRIMARY_ADMIN_EMAIL = 'helluvaboss2663@gmail.com';
 
@@ -135,10 +136,185 @@ export function consumeGoogleRedirectResult(): Promise<User | null> {
   return redirectResultPromise;
 }
 
+interface GoogleSignInCodedError extends Error {
+  code: string;
+  clientId?: string;
+}
+
+function createCodedAuthError(
+  code: string,
+  message: string,
+  clientId?: string,
+): GoogleSignInCodedError {
+  const err = new Error(message) as GoogleSignInCodedError;
+  err.code = code;
+  if (clientId) err.clientId = clientId;
+  return err;
+}
+
+function createDesktopPairId(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID();
+  }
+  const bytes = new Uint8Array(24);
+  if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
+    crypto.getRandomValues(bytes);
+  } else {
+    for (let i = 0; i < bytes.length; i += 1) {
+      bytes[i] = Math.floor(Math.random() * 256);
+    }
+  }
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+export async function signInWithGoogleIdToken(idToken: string): Promise<User> {
+  await setPersistence(auth, browserLocalPersistence).catch(() => {
+    // Continue with default persistence if browserLocalPersistence unavailable
+  });
+  const credential = GoogleAuthProvider.credential(idToken);
+  const cred = await signInWithCredential(auth, credential);
+  return cred.user;
+}
+
+export async function signInWithGoogleViaSystemBrowser(): Promise<User> {
+  const tauriInternals = (
+    window as unknown as {
+      __TAURI_INTERNALS__?: {
+        invoke?: (cmd: string, args?: Record<string, unknown>) => Promise<unknown>;
+      };
+    }
+  ).__TAURI_INTERNALS__;
+
+  if (!tauriInternals || typeof tauriInternals.invoke !== 'function') {
+    throw createCodedAuthError(
+      'auth/tauri-open-url-failed',
+      'Standard-Browser konnte nicht geöffnet werden.',
+    );
+  }
+
+  const pairId = createDesktopPairId();
+  const origin = getApiOrigin();
+  const startUrl = `${origin}/api/auth/google-signin/start?pair=${encodeURIComponent(pairId)}&desktop=1`;
+
+  try {
+    await tauriInternals.invoke('open_external_url', { url: startUrl });
+  } catch {
+    throw createCodedAuthError(
+      'auth/tauri-open-url-failed',
+      'Standard-Browser konnte nicht gestartet werden.',
+    );
+  }
+
+  const deadline = Date.now() + 120_000;
+  let consecutiveMissing = 0;
+
+  while (Date.now() < deadline) {
+    await new Promise((resolve) => window.setTimeout(resolve, 1500));
+    let data: {
+      ready?: boolean;
+      ok?: boolean;
+      missing?: boolean;
+      idToken?: string;
+      clientId?: string;
+      error?: string;
+    };
+    try {
+      const resp = await fetch('/api/auth/google-signin/claim', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        body: JSON.stringify({ pairId }),
+      });
+      if (!resp.ok) {
+        if (resp.status === 404) {
+          throw createCodedAuthError(
+            'auth/google-signin-unconfigured',
+            'Desktop-Google-Anmeldung ist auf dem Server noch nicht veröffentlicht.',
+          );
+        }
+        continue;
+      }
+      data = (await resp.json()) as typeof data;
+    } catch (err) {
+      if (
+        typeof err === 'object' &&
+        err !== null &&
+        'code' in err &&
+        String((err as { code?: unknown }).code) === 'auth/google-signin-unconfigured'
+      ) {
+        throw err;
+      }
+      continue;
+    }
+
+    if (data.ready === true && data.ok === true && data.idToken) {
+      try {
+        return await signInWithGoogleIdToken(data.idToken);
+      } catch (err) {
+        const fbCode =
+          typeof err === 'object' && err !== null && 'code' in err
+            ? String((err as { code?: unknown }).code || '')
+            : '';
+        const fbMsg = err instanceof Error ? err.message : '';
+        if (
+          fbCode.includes('invalid-credential') ||
+          fbCode.includes('invalid-id-token') ||
+          fbMsg.toLowerCase().includes('audience')
+        ) {
+          throw createCodedAuthError(
+            'auth/google-audience-mismatch',
+            fbMsg || 'OAuth Client ID is not safelisted in Firebase Auth.',
+            data.clientId,
+          );
+        }
+        throw err;
+      }
+    }
+
+    if (data.ready === true && data.ok === false) {
+      throw createCodedAuthError(
+        'auth/google-signin-server-error',
+        data.error || 'Google-Anmeldung fehlgeschlagen.',
+      );
+    }
+
+    if (data.missing) {
+      consecutiveMissing += 1;
+      if (consecutiveMissing >= 6) {
+        throw createCodedAuthError(
+          'auth/google-signin-timeout',
+          'Die Anmeldung wurde abgebrochen oder ist abgelaufen.',
+        );
+      }
+    } else {
+      consecutiveMissing = 0;
+    }
+  }
+
+  throw createCodedAuthError(
+    'auth/google-signin-timeout',
+    'Die Google-Anmeldung hat zu lange gedauert.',
+  );
+}
+
 export async function signInWithGoogle(): Promise<User | null> {
   await setPersistence(auth, browserLocalPersistence).catch(() => {
     // Continue with default persistence if browserLocalPersistence unavailable
   });
+
+  if (desktopMode) {
+    const tauriInternals = (
+      window as unknown as {
+        __TAURI_INTERNALS__?: {
+          invoke?: (cmd: string, args?: Record<string, unknown>) => Promise<unknown>;
+        };
+      }
+    ).__TAURI_INTERNALS__;
+    if (tauriInternals && typeof tauriInternals.invoke === 'function') {
+      return signInWithGoogleViaSystemBrowser();
+    }
+  }
+
   try {
     const cred = await signInWithPopup(auth, googleProvider);
     return cred.user;
@@ -148,8 +324,6 @@ export async function signInWithGoogle(): Promise<User | null> {
         ? String((err as { code?: unknown }).code || '')
         : '';
     // On regular web browsers, fall back to redirect if popup was blocked.
-    // On Tauri desktop WebView2, redirect loses cross-origin auth storage and bounces back to Home logged out,
-    // so let the caller display a clear popup-blocked / browser sign-in hint instead.
     if (
       !desktopMode &&
       (code === 'auth/popup-blocked' || code === 'auth/operation-not-supported-in-this-environment')
