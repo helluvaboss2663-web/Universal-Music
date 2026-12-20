@@ -80,6 +80,12 @@ export function HateOrLoveView({
   const hateStampRef = useRef<HTMLDivElement | null>(null);
   const loveBorderRef = useRef<HTMLDivElement | null>(null);
   const hateBorderRef = useRef<HTMLDivElement | null>(null);
+  const loveGlowRef = useRef<HTMLDivElement | null>(null);
+  const hateGlowRef = useRef<HTMLDivElement | null>(null);
+  const sheenRef = useRef<HTMLDivElement | null>(null);
+  const loveBtnRef = useRef<HTMLSpanElement | null>(null);
+  const hateBtnRef = useRef<HTMLSpanElement | null>(null);
+  const cardArtRef = useRef<HTMLImageElement | null>(null);
 
   const dragRef = useRef({
     active: false,
@@ -219,61 +225,157 @@ export function HateOrLoveView({
   }, [activeCard, autoPreview, currentTrackId, onPlayTrack, visibleDeck]);
 
   const applyCardVisuals = useCallback(
-    (x: number, y: number, options?: { transition?: string; fadeActive?: boolean; forceDir?: 'left' | 'right' }) => {
+    (
+      x: number,
+      y: number,
+      options?: {
+        transition?: string;
+        opacityTransition?: string;
+        liftTransition?: string;
+        fadeActive?: boolean;
+        forceDir?: 'left' | 'right';
+        activeScale?: number;
+        rotateOverride?: number;
+      },
+    ) => {
       const card = activeCardRef.current;
-      const clampedRot = Math.max(-16, Math.min(16, x * 0.045));
+      const clampedRot =
+        options?.rotateOverride ?? Math.max(-22, Math.min(22, x * 0.052));
       const progress = Math.max(-1, Math.min(1, x / SWIPE_THRESHOLD_PX));
       const absP = Math.min(1, Math.abs(progress));
-      const loveP = options?.forceDir === 'right' ? 1 : options?.forceDir === 'left' ? 0 : Math.max(0, progress);
-      const hateP = options?.forceDir === 'left' ? 1 : options?.forceDir === 'right' ? 0 : Math.max(0, -progress);
+      const loveP =
+        options?.forceDir === 'right'
+          ? 1
+          : options?.forceDir === 'left'
+            ? 0
+            : Math.max(0, progress);
+      const hateP =
+        options?.forceDir === 'left'
+          ? 1
+          : options?.forceDir === 'right'
+            ? 0
+            : Math.max(0, -progress);
+
+      const scale = options?.activeScale ?? (options?.fadeActive ? 0.94 : 1 - absP * 0.015);
+      const hasTransition = Boolean(options?.transition);
 
       if (card) {
-        card.style.transition = options?.transition ?? 'none';
-        card.style.transform = `translate3d(${x.toFixed(1)}px, ${y.toFixed(1)}px, 0) rotate(${clampedRot.toFixed(2)}deg)`;
+        const opT = options?.opacityTransition ?? (hasTransition ? '260ms ease-out' : '0ms');
+        card.style.transition = hasTransition
+          ? `transform ${options!.transition}, opacity ${opT}`
+          : 'none';
+        card.style.transform = `perspective(1200px) translate3d(${x.toFixed(1)}px, ${y.toFixed(1)}px, 0) rotate(${clampedRot.toFixed(2)}deg) scale(${scale.toFixed(4)})`;
         card.style.opacity = options?.fadeActive ? '0' : '1';
       }
 
+      // Subtle opposite parallax shift inside the artwork for extra cinematic depth
+      if (cardArtRef.current) {
+        const artX = Math.max(-18, Math.min(18, -x * 0.04));
+        const artScale = 1.03 + absP * 0.04;
+        cardArtRef.current.style.transition = hasTransition
+          ? `transform ${options!.transition}`
+          : 'none';
+        cardArtRef.current.style.transform = `translate3d(${artX.toFixed(1)}px, 0, 0) scale(${artScale.toFixed(4)})`;
+      }
+
+      // Sliding directional glass sheen across the card face as it tilts
+      if (sheenRef.current) {
+        const sheenShift = Math.max(-60, Math.min(60, x * 0.25));
+        const sheenOpacity = Math.min(0.32, absP * 0.3);
+        sheenRef.current.style.transition = hasTransition
+          ? 'transform 420ms cubic-bezier(0.22, 1, 0.36, 1), opacity 260ms ease-out'
+          : 'none';
+        sheenRef.current.style.transform = `translate3d(${sheenShift.toFixed(1)}%, 0, 0) skewX(-16deg)`;
+        sheenRef.current.style.opacity = options?.fadeActive ? '0' : sheenOpacity.toFixed(3);
+      }
+
+      const tintT = hasTransition ? 'opacity 260ms cubic-bezier(0.22, 1, 0.36, 1)' : 'none';
       if (loveTintRef.current) {
-        loveTintRef.current.style.transition = options?.transition ? 'opacity 220ms ease-out' : 'none';
+        loveTintRef.current.style.transition = tintT;
         loveTintRef.current.style.opacity = loveP.toFixed(3);
       }
       if (hateTintRef.current) {
-        hateTintRef.current.style.transition = options?.transition ? 'opacity 220ms ease-out' : 'none';
+        hateTintRef.current.style.transition = tintT;
         hateTintRef.current.style.opacity = hateP.toFixed(3);
       }
+
+      const stampT = hasTransition
+        ? 'opacity 200ms cubic-bezier(0.22, 1, 0.36, 1), transform 260ms cubic-bezier(0.22, 1.35, 0.36, 1)'
+        : 'none';
       if (loveStampRef.current) {
-        loveStampRef.current.style.transition = options?.transition ? 'opacity 180ms ease-out, transform 180ms ease-out' : 'none';
+        loveStampRef.current.style.transition = stampT;
         loveStampRef.current.style.opacity = loveP.toFixed(3);
-        loveStampRef.current.style.transform = `rotate(-12deg) scale(${(0.86 + loveP * 0.14).toFixed(3)})`;
+        loveStampRef.current.style.transform = `rotate(-12deg) scale(${(0.82 + loveP * 0.2).toFixed(3)})`;
       }
       if (hateStampRef.current) {
-        hateStampRef.current.style.transition = options?.transition ? 'opacity 180ms ease-out, transform 180ms ease-out' : 'none';
+        hateStampRef.current.style.transition = stampT;
         hateStampRef.current.style.opacity = hateP.toFixed(3);
-        hateStampRef.current.style.transform = `rotate(12deg) scale(${(0.86 + hateP * 0.14).toFixed(3)})`;
+        hateStampRef.current.style.transform = `rotate(12deg) scale(${(0.82 + hateP * 0.2).toFixed(3)})`;
       }
+
+      const borderT = hasTransition ? 'opacity 200ms ease-out' : 'none';
       if (loveBorderRef.current) {
-        loveBorderRef.current.style.transition = options?.transition ? 'opacity 180ms ease-out' : 'none';
+        loveBorderRef.current.style.transition = borderT;
         loveBorderRef.current.style.opacity = loveP.toFixed(3);
       }
       if (hateBorderRef.current) {
-        hateBorderRef.current.style.transition = options?.transition ? 'opacity 180ms ease-out' : 'none';
+        hateBorderRef.current.style.transition = borderT;
         hateBorderRef.current.style.opacity = hateP.toFixed(3);
       }
 
-      // Smooth GPU-composited parallax lift for next & third cards
-      const liftT = options?.transition ? 'transform 300ms cubic-bezier(0.22, 1, 0.36, 1), opacity 300ms ease-out' : 'none';
+      // Ambient stage aura glow behind the deck (GPU opacity only)
+      const glowT = hasTransition
+        ? 'opacity 360ms cubic-bezier(0.22, 1, 0.36, 1), transform 360ms cubic-bezier(0.22, 1, 0.36, 1)'
+        : 'none';
+      if (loveGlowRef.current) {
+        loveGlowRef.current.style.transition = glowT;
+        loveGlowRef.current.style.opacity = (options?.fadeActive && options?.forceDir === 'right'
+          ? 0.85
+          : loveP * 0.72
+        ).toFixed(3);
+        loveGlowRef.current.style.transform = `translate3d(${(loveP * 18).toFixed(1)}px, 0, 0) scale(${(0.92 + loveP * 0.14).toFixed(3)})`;
+      }
+      if (hateGlowRef.current) {
+        hateGlowRef.current.style.transition = glowT;
+        hateGlowRef.current.style.opacity = (options?.fadeActive && options?.forceDir === 'left'
+          ? 0.85
+          : hateP * 0.72
+        ).toFixed(3);
+        hateGlowRef.current.style.transform = `translate3d(${(-hateP * 18).toFixed(1)}px, 0, 0) scale(${(0.92 + hateP * 0.14).toFixed(3)})`;
+      }
+
+      // Tactile button scale pulse synchronized with swipe direction
+      if (loveBtnRef.current) {
+        loveBtnRef.current.style.transition = hasTransition
+          ? 'transform 280ms cubic-bezier(0.22, 1.4, 0.36, 1)'
+          : 'transform 80ms linear';
+        loveBtnRef.current.style.transform = `scale(${(1 + loveP * 0.16).toFixed(3)})`;
+      }
+      if (hateBtnRef.current) {
+        hateBtnRef.current.style.transition = hasTransition
+          ? 'transform 280ms cubic-bezier(0.22, 1.4, 0.36, 1)'
+          : 'transform 80ms linear';
+        hateBtnRef.current.style.transform = `scale(${(1 + hateP * 0.16).toFixed(3)})`;
+      }
+
+      // Synchronized GPU-composited parallax rise for peeking deck cards
+      const liftT =
+        options?.liftTransition ??
+        (hasTransition
+          ? 'transform 560ms cubic-bezier(0.22, 1, 0.36, 1), opacity 480ms ease-out'
+          : 'none');
       if (nextCardRef.current) {
-        const nextY = (1 - absP) * 12;
-        const nextScale = 0.955 + absP * 0.045;
-        const nextOpacity = 0.72 + absP * 0.28;
+        const nextY = (1 - absP) * 16;
+        const nextScale = 0.945 + absP * 0.055;
+        const nextOpacity = 0.68 + absP * 0.32;
         nextCardRef.current.style.transition = liftT;
         nextCardRef.current.style.transform = `translate3d(0, ${nextY.toFixed(1)}px, 0) scale(${nextScale.toFixed(4)})`;
         nextCardRef.current.style.opacity = nextOpacity.toFixed(3);
       }
       if (thirdCardRef.current) {
-        const thirdY = (1 - absP) * 24;
-        const thirdScale = 0.91 + absP * 0.045;
-        const thirdOpacity = 0.35 + absP * 0.37;
+        const thirdY = (1 - absP) * 30;
+        const thirdScale = 0.89 + absP * 0.055;
+        const thirdOpacity = 0.3 + absP * 0.38;
         thirdCardRef.current.style.transition = liftT;
         thirdCardRef.current.style.transform = `translate3d(0, ${thirdY.toFixed(1)}px, 0) scale(${thirdScale.toFixed(4)})`;
         thirdCardRef.current.style.opacity = thirdOpacity.toFixed(3);
@@ -305,45 +407,67 @@ export function HateOrLoveView({
       dragRef.current.active = false;
       const card = activeCard;
       const dir = verdict === 'love' ? 1 : -1;
-      const flyDist = Math.max(540, Math.min(760, window.innerWidth * 0.65));
+      const flyDist = Math.max(520, Math.min(780, window.innerWidth * 0.62));
       const endX = dir * flyDist;
-      const endY = Math.max(-40, Math.min(80, dragRef.current.y + 30));
+      const endY = Math.max(-24, Math.min(92, dragRef.current.y + 44));
+      const endRot = dir * 21;
 
-      setLastUndoTrack(card);
       if (tugTimerRef.current !== null) window.clearTimeout(tugTimerRef.current);
       if (exitTimerRef.current !== null) window.clearTimeout(exitTimerRef.current);
 
-      const finishExit = (durationMs: number) => {
+      const finishExit = (durationMs: number, delayLiftMs = 0) => {
+        // Gentle acceleration curve so the card glides smoothly across the full 650ms (no sudden zoom + slow crawl)
+        const exitEase = 'cubic-bezier(0.32, 0.04, 0.24, 1)';
         applyCardVisuals(endX, endY, {
-          transition: `transform ${durationMs}ms cubic-bezier(0.22, 1, 0.36, 1), opacity ${Math.max(240, Math.round(durationMs * 0.88))}ms ease-out`,
+          transition: `${durationMs}ms ${exitEase}`,
+          opacityTransition: `${Math.round(durationMs * 0.58)}ms ease-in ${Math.round(durationMs * 0.36)}ms`,
+          liftTransition: `transform ${durationMs + delayLiftMs}ms cubic-bezier(0.22, 1, 0.36, 1), opacity ${Math.round(durationMs * 0.85)}ms ease-out`,
           fadeActive: true,
           forceDir: verdict === 'love' ? 'right' : 'left',
+          activeScale: 0.93,
+          rotateOverride: endRot,
         });
 
+        // Update React state ONLY after the animation finishes -> zero mid-glide re-render stutter!
         exitTimerRef.current = window.setTimeout(() => {
           exitTimerRef.current = null;
           dragRef.current.x = 0;
           dragRef.current.y = 0;
           dragRef.current.vx = 0;
+          setLastUndoTrack(card);
           onSwipe(card, verdict);
           setDeck((prev) => prev.filter((item) => item.id !== card.id));
+          // Softly settle ambient aura after card swap
+          if (loveGlowRef.current) {
+            loveGlowRef.current.style.transition = 'opacity 320ms ease-out';
+            loveGlowRef.current.style.opacity = '0';
+          }
+          if (hateGlowRef.current) {
+            hateGlowRef.current.style.transition = 'opacity 320ms ease-out';
+            hateGlowRef.current.style.opacity = '0';
+          }
+          if (loveBtnRef.current) loveBtnRef.current.style.transform = 'scale(1)';
+          if (hateBtnRef.current) hateBtnRef.current.style.transform = 'scale(1)';
           exitingRef.current = false;
         }, durationMs);
       };
 
       if (fromButton) {
-        // Phase 1 (180ms): Soft red/green wash + gentle pull left/right -> Phase 2 (470ms) = 650ms total
-        applyCardVisuals(dir * 52, 6, {
-          transition: 'transform 180ms cubic-bezier(0.22, 1, 0.36, 1)',
+        // Phase 1 (220ms): Smooth anticipation pull + color tint + stamp pop -> Phase 2 (600ms) = 820ms total
+        applyCardVisuals(dir * 62, 10, {
+          transition: '220ms cubic-bezier(0.22, 1, 0.36, 1)',
+          liftTransition: 'transform 820ms cubic-bezier(0.22, 1, 0.36, 1), opacity 660ms ease-out',
           forceDir: verdict === 'love' ? 'right' : 'left',
+          activeScale: 0.995,
+          rotateOverride: dir * 7,
         });
         tugTimerRef.current = window.setTimeout(() => {
           tugTimerRef.current = null;
-          finishExit(470);
-        }, 180);
+          finishExit(600, 0);
+        }, 220);
       } else {
-        // Drag release exit: smooth 650ms glide
-        finishExit(650);
+        // Drag release exit: silky 820ms curved momentum glide
+        finishExit(820, 0);
       }
     },
     [activeCard, applyCardVisuals, onSwipe],
@@ -458,7 +582,7 @@ export function HateOrLoveView({
       d.y = 0;
       d.vx = 0;
       applyCardVisuals(0, 0, {
-        transition: 'transform 380ms cubic-bezier(0.22, 1.28, 0.36, 1)',
+        transition: '460ms cubic-bezier(0.18, 1.32, 0.35, 1)',
       });
     }
   };
@@ -550,16 +674,30 @@ export function HateOrLoveView({
         {/* Card Deck Stage */}
         <section className="flex flex-col items-center gap-5">
           <div className="relative w-full max-w-[380px] h-[470px] sm:h-[500px] select-none touch-none">
+            {/* Ambient radial glow halos behind deck reacting to swipe direction */}
+            <div
+              ref={hateGlowRef}
+              aria-hidden="true"
+              style={{ opacity: 0 }}
+              className="pointer-events-none absolute -inset-8 rounded-[48px] bg-[radial-gradient(circle_at_35%_50%,rgba(244,63,94,0.42),transparent_68%)] will-change-[transform,opacity]"
+            />
+            <div
+              ref={loveGlowRef}
+              aria-hidden="true"
+              style={{ opacity: 0 }}
+              className="pointer-events-none absolute -inset-8 rounded-[48px] bg-[radial-gradient(circle_at_65%_50%,rgba(16,185,129,0.42),transparent_68%)] will-change-[transform,opacity]"
+            />
+
             {/* Third background card */}
             {thirdCard && (
               <div
                 ref={thirdCardRef}
                 aria-hidden="true"
                 style={{
-                  transform: 'translate3d(0, 24px, 0) scale(0.91)',
-                  opacity: 0.35,
+                  transform: 'translate3d(0, 30px, 0) scale(0.89)',
+                  opacity: 0.3,
                 }}
-                className="absolute inset-0 um-radius um-glass border border-[var(--um-border)] pointer-events-none will-change-transform origin-top"
+                className="absolute inset-0 um-radius um-glass border border-[var(--um-border)] pointer-events-none will-change-[transform,opacity] origin-top"
               />
             )}
 
@@ -570,10 +708,10 @@ export function HateOrLoveView({
                 key={nextCard.id}
                 aria-hidden="true"
                 style={{
-                  transform: 'translate3d(0, 12px, 0) scale(0.955)',
-                  opacity: 0.72,
+                  transform: 'translate3d(0, 16px, 0) scale(0.945)',
+                  opacity: 0.68,
                 }}
-                className="absolute inset-0 um-radius overflow-hidden um-glass border border-[var(--um-border)] pointer-events-none will-change-transform origin-top"
+                className="absolute inset-0 um-radius overflow-hidden um-glass border border-[var(--um-border)] pointer-events-none will-change-[transform,opacity] origin-top"
               >
                 <div className="w-full h-full flex flex-col justify-end p-5 relative">
                   {nextCard.coverUrl && (
@@ -582,7 +720,7 @@ export function HateOrLoveView({
                       alt=""
                       referrerPolicy="no-referrer"
                       decoding="async"
-                      className="absolute inset-0 w-full h-full object-cover opacity-55"
+                      className="absolute inset-0 w-full h-full object-cover"
                     />
                   )}
                   <div className="absolute inset-0 bg-gradient-to-t from-black/90 via-black/45 to-black/15" />
@@ -608,19 +746,22 @@ export function HateOrLoveView({
                 onPointerUp={handlePointerUp}
                 onPointerCancel={handlePointerUp}
                 style={{
-                  transform: 'translate3d(0, 0, 0) rotate(0deg)',
+                  transform: 'perspective(1200px) translate3d(0, 0, 0) rotate(0deg) scale(1)',
+                  transformOrigin: '50% 82%',
                 }}
-                className="absolute inset-0 um-radius overflow-hidden um-glass-strong shadow-2xl cursor-grab border border-[var(--um-border-strong)] will-change-transform"
+                className="absolute inset-0 um-radius overflow-hidden um-glass-strong shadow-2xl cursor-grab border border-[var(--um-border-strong)] will-change-[transform,opacity]"
               >
-                {/* Cover Artwork Backdrop */}
+                {/* Cover Artwork Backdrop (subtle counter-parallax on drag) */}
                 {activeCard.coverUrl ? (
                   <img
+                    ref={cardArtRef}
                     src={activeCard.coverUrl}
                     alt={activeCard.title}
                     referrerPolicy="no-referrer"
                     draggable={false}
                     decoding="async"
-                    className="absolute inset-0 w-full h-full object-cover pointer-events-none"
+                    style={{ transform: 'translate3d(0, 0, 0) scale(1.03)' }}
+                    className="absolute inset-0 w-full h-full object-cover pointer-events-none will-change-transform"
                   />
                 ) : (
                   <div className="absolute inset-0 bg-gradient-to-br from-zinc-800 via-zinc-900 to-black flex items-center justify-center pointer-events-none">
@@ -630,6 +771,13 @@ export function HateOrLoveView({
 
                 {/* Gradient overlay for legible typography */}
                 <div className="absolute inset-0 bg-gradient-to-t from-black/95 via-black/35 to-black/25 pointer-events-none" />
+
+                {/* Subtle glass sheen sweep responding to tilt angle */}
+                <div
+                  ref={sheenRef}
+                  style={{ opacity: 0, transform: 'translate3d(0%, 0, 0) skewX(-16deg)' }}
+                  className="pointer-events-none absolute -inset-y-10 inset-x-1/4 bg-gradient-to-r from-transparent via-white/35 to-transparent will-change-[transform,opacity]"
+                />
 
                 {/* GPU-composited border glows & tint flashes (zero border-color repaint) */}
                 <div
@@ -671,9 +819,9 @@ export function HateOrLoveView({
                   I don&apos;t like that
                 </div>
 
-                {/* Platform badge top-right */}
+                {/* Platform badge top-left (no backdrop-blur for 120fps drag) */}
                 <div className="relative z-10 flex items-center justify-between p-4 pointer-events-none">
-                  <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-black/55 backdrop-blur-md text-[11px] font-medium text-white border border-white/15">
+                  <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-black/70 text-[11px] font-medium text-white border border-white/15">
                     <PlatformMark platform={activeCard.platform} size={12} />
                     <span>{PLATFORM_META[activeCard.platform]?.shortLabel ?? activeCard.platform}</span>
                   </span>
@@ -754,7 +902,10 @@ export function HateOrLoveView({
               title="I don't like that (←)"
               aria-label="I don't like that"
             >
-              <span className="w-14 h-14 sm:w-16 sm:h-16 rounded-full bg-rose-500/15 border-2 border-rose-500/45 text-rose-400 flex items-center justify-center group-hover:bg-rose-500 group-hover:text-white transition-all shadow-lg active:scale-95">
+              <span
+                ref={hateBtnRef}
+                className="w-14 h-14 sm:w-16 sm:h-16 rounded-full bg-rose-500/15 border-2 border-rose-500/45 text-rose-400 flex items-center justify-center group-hover:bg-rose-500 group-hover:text-white transition-colors shadow-lg active:scale-95 will-change-transform"
+              >
                 <X className="w-7 h-7" />
               </span>
               <span className="text-[11px] font-medium text-rose-300 whitespace-nowrap">
@@ -786,7 +937,10 @@ export function HateOrLoveView({
               title="I like that (→)"
               aria-label="I like that"
             >
-              <span className="w-14 h-14 sm:w-16 sm:h-16 rounded-full bg-emerald-500/15 border-2 border-emerald-500/45 text-emerald-400 flex items-center justify-center group-hover:bg-emerald-500 group-hover:text-[#090b0f] transition-all shadow-lg active:scale-95">
+              <span
+                ref={loveBtnRef}
+                className="w-14 h-14 sm:w-16 sm:h-16 rounded-full bg-emerald-500/15 border-2 border-emerald-500/45 text-emerald-400 flex items-center justify-center group-hover:bg-emerald-500 group-hover:text-[#090b0f] transition-colors shadow-lg active:scale-95 will-change-transform"
+              >
                 <Heart className="w-7 h-7 fill-current" />
               </span>
               <span className="text-[11px] font-medium text-emerald-300 whitespace-nowrap">

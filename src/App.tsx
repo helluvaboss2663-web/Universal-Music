@@ -1267,6 +1267,10 @@ export default function App() {
   const audioEngineRef = useRef<UmAudioEngine | null>(null);
   const lastEndedAtRef = useRef(0);
   const pendingAutoPlayRef = useRef(false);
+  const pageRef = useRef(page);
+  pageRef.current = page;
+  const prevPageRef = useRef(page);
+  const playbackOriginRef = useRef<'hate-or-love' | 'other' | null>(null);
 
   // Sync volume, mute, 10-band EQ & Boost+ (loudness only) to HTML5 audio, Spotify SDK, and YouTube IFrame Player
   useEffect(() => {
@@ -1454,6 +1458,8 @@ export default function App() {
       }
 
       const reqId = ++playRequestIdRef.current;
+      playbackOriginRef.current =
+        pageRef.current === 'hate-or-love' ? 'hate-or-love' : 'other';
 
       // Cleanly pause opposite engines before switching tracks
       destroyHls();
@@ -1843,8 +1849,20 @@ export default function App() {
     setLoadingAudio(false);
     setIsPlaying(false);
     setCurrentTime(0);
+    playbackOriginRef.current = null;
     setAudioError(null);
   }, []);
+
+  // Stop music automatically when leaving Hate or Love if it originated there
+  useEffect(() => {
+    const prevPage = prevPageRef.current;
+    prevPageRef.current = page;
+    if (prevPage === 'hate-or-love' && page !== 'hate-or-love') {
+      if (playbackOriginRef.current === 'hate-or-love') {
+        handleStop();
+      }
+    }
+  }, [handleStop, page]);
 
   const handleSeek = useCallback(
     (time: number) => {
