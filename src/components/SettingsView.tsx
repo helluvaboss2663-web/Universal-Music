@@ -920,6 +920,39 @@ export function SettingsView({
               pwa={pwa}
               onOpenPlatforms={() => onTabChange('platforms')}
             />
+            <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 um-radius-sm border border-[var(--um-border)] bg-black/15 dark:bg-white/[0.03] text-xs">
+              <div className="min-w-0 flex-1 space-y-0.5">
+                <div className="font-medium text-[var(--um-text-primary)]">
+                  {lang === 'de'
+                    ? 'Automatische Hintergrund-Updates'
+                    : 'Automatic background updates'}
+                </div>
+                <p className="text-[11px] text-[var(--um-text-secondary)] leading-relaxed">
+                  {lang === 'de'
+                    ? 'Prüft bei jedem Start auf neue Versionen sowie kleine Korrekturen und Einstellungen derselben Version und aktualisiert automatisch im Hintergrund.'
+                    : 'Checks on every launch for new versions as well as same-version fixes and settings, updating automatically in the background.'}
+                </p>
+              </div>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={pwa.autoUpdateEnabled}
+                onClick={() => pwa.setAutoUpdateEnabled(!pwa.autoUpdateEnabled)}
+                className={`px-3.5 py-1.5 um-radius-sm text-xs font-semibold border transition-colors whitespace-nowrap shrink-0 um-accent-ring ${
+                  pwa.autoUpdateEnabled
+                    ? 'um-accent-bg text-[#090b0f] border-transparent'
+                    : 'border-[var(--um-border-strong)] text-[var(--um-text-muted)] hover:text-[var(--um-text-primary)]'
+                }`}
+              >
+                {pwa.autoUpdateEnabled
+                  ? lang === 'de'
+                    ? 'Aktiv'
+                    : 'On'
+                  : lang === 'de'
+                    ? 'Aus'
+                    : 'Off'}
+              </button>
+            </div>
             <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 um-radius-sm border border-[var(--um-border)] bg-black/15 dark:bg-white/[0.03] text-xs text-[var(--um-text-secondary)]">
               <span className="inline-flex items-center gap-2 font-medium text-[var(--um-text-primary)]">
                 <Download className="w-3.5 h-3.5 um-accent-text shrink-0" />

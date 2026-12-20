@@ -2,11 +2,14 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { registerSW } from 'virtual:pwa-register';
 import {
   downloadAndRunDesktopUpdate,
+  getDesktopAutoUpdateEnabled,
   isTauriDesktop,
   resetBackendOfflineCache,
+  setDesktopAutoUpdateEnabled,
 } from '../lib/tauriBridge';
 
 declare const __APP_VERSION__: string | undefined;
+declare const __APP_BUILD_ID__: string | undefined;
 
 interface BeforeInstallPromptEvent extends Event {
   prompt: () => Promise<void>;
@@ -15,7 +18,11 @@ interface BeforeInstallPromptEvent extends Event {
 
 interface VersionApiPayload {
   version?: string;
+  buildId?: string | null;
+  configVersion?: string | null;
+  appConfig?: Record<string, unknown> | null;
   downloadUrl?: string | null;
+  desktopReleaseKey?: string | null;
   releaseNotes?: string | null;
   checkedAt?: string;
 }
@@ -24,6 +31,26 @@ const APP_VERSION =
   typeof __APP_VERSION__ === 'string' && __APP_VERSION__.trim()
     ? __APP_VERSION__.trim()
     : '1.0.0';
+
+const APP_BUILD_ID =
+  typeof __APP_BUILD_ID__ === 'string' && __APP_BUILD_ID__.trim()
+    ? __APP_BUILD_ID__.trim()
+    : '';
+
+const AUTO_UPDATE_STORAGE_KEY = 'um_auto_bg_update';
+const APPLIED_CONFIG_VERSION_KEY = 'um_applied_config_version';
+const APPLIED_CONFIG_DATA_KEY = 'um_applied_remote_config';
+const AUTO_RELOAD_SESSION_KEY = 'um_auto_reload_build';
+
+function readStoredAutoUpdate(): boolean {
+  try {
+    const raw = localStorage.getItem(AUTO_UPDATE_STORAGE_KEY);
+    if (raw === '0' || raw === 'false') return false;
+  } catch {
+    // Default true
+  }
+  return true;
+}
 
 function parseVersionTuple(raw: string): [number, number, number] {
   const cleaned = raw.trim().replace(/^v/i, '');
@@ -44,15 +71,21 @@ function isNewerSemver(remote: string, current: string): boolean {
 
 export interface PWAInstallState {
   appVersion: string;
+  appBuildId: string;
+  configVersion: string | null;
+  autoUpdateEnabled: boolean;
+  setAutoUpdateEnabled: (enabled: boolean) => void;
   isDesktopApp: boolean;
   canInstall: boolean;
   isInstalled: boolean;
   isIOS: boolean;
   needRefresh: boolean;
   remoteUpdateAvailable: boolean;
+  sameVersionUpdateAvailable: boolean;
   updateAvailable: boolean;
   remoteVersion: string | null;
   desktopDownloadUrl: string | null;
+  desktopReleaseKey: string | null;
   releaseNotes: string | null;
   checkingUpdates: boolean;
   installingUpdate: boolean;
@@ -84,8 +117,18 @@ export function usePWAInstall(): PWAInstallState {
 
   const [needRefresh, setNeedRefresh] = useState(false);
   const [remoteUpdateAvailable, setRemoteUpdateAvailable] = useState(false);
+  const [sameVersionUpdateAvailable, setSameVersionUpdateAvailable] = useState(false);
   const [remoteVersion, setRemoteVersion] = useState<string | null>(null);
+  const [configVersion, setConfigVersion] = useState<string | null>(() => {
+    try {
+      return localStorage.getItem(APPLIED_CONFIG_VERSION_KEY);
+    } catch {
+      return null;
+    }
+  });
+  const [autoUpdateEnabled, setAutoUpdateEnabledState] = useState<boolean>(readStoredAutoUpdate);
   const [desktopDownloadUrl, setDesktopDownloadUrl] = useState<string | null>(null);
+  const [desktopReleaseKey, setDesktopReleaseKey] = useState<string | null>(null);
   const [releaseNotes, setReleaseNotes] = useState<string | null>(null);
   const [checkingUpdates, setCheckingUpdates] = useState(false);
   const [installingUpdate, setInstallingUpdate] = useState(false);
@@ -95,35 +138,157 @@ export function usePWAInstall(): PWAInstallState {
 
   const swUpdateFnRef = useRef<((reloadPage?: boolean) => Promise<void>) | null>(null);
   const swRegistrationRef = useRef<ServiceWorkerRegistration | null>(null);
+  const autoUpdateEnabledRef = useRef(autoUpdateEnabled);
+  autoUpdateEnabledRef.current = autoUpdateEnabled;
+
+  // Sync auto-update preference with Tauri backend on desktop startup
+  useEffect(() => {
+    if (!isDesktopApp) return;
+    void getDesktopAutoUpdateEnabled().then((remotePref) => {
+      if (typeof remotePref === 'boolean') {
+        setAutoUpdateEnabledState(remotePref);
+        try {
+          localStorage.setItem(AUTO_UPDATE_STORAGE_KEY, remotePref ? '1' : '0');
+        } catch {
+          // Ignore storage error
+        }
+      }
+    });
+  }, [isDesktopApp]);
+
+  const setAutoUpdateEnabled = useCallback(
+    (enabled: boolean) => {
+      setAutoUpdateEnabledState(enabled);
+      try {
+        localStorage.setItem(AUTO_UPDATE_STORAGE_KEY, enabled ? '1' : '0');
+      } catch {
+        // Ignore storage error
+      }
+      if (isDesktopApp) {
+        void setDesktopAutoUpdateEnabled(enabled);
+      }
+    },
+    [isDesktopApp],
+  );
+
+  const triggerSilentWebReload = useCallback(async (targetKey: string) => {
+    if (isTauriDesktop() || !autoUpdateEnabledRef.current) return;
+    try {
+      if (sessionStorage.getItem(AUTO_RELOAD_SESSION_KEY) === targetKey) {
+        return; // Prevent reload loops for the exact same build
+      }
+      sessionStorage.setItem(AUTO_RELOAD_SESSION_KEY, targetKey);
+    } catch {
+      return;
+    }
+
+    try {
+      if (swUpdateFnRef.current) {
+        await swUpdateFnRef.current(true);
+        return;
+      }
+      await swRegistrationRef.current?.update();
+      if (typeof caches !== 'undefined') {
+        const keys = await caches.keys();
+        await Promise.all(keys.map((key) => caches.delete(key)));
+      }
+      window.location.reload();
+    } catch {
+      // Non-fatal
+    }
+  }, []);
 
   const fetchServerVersion = useCallback(async (): Promise<{
     newer: boolean;
+    sameVersionHotfix: boolean;
     downloadUrl: string | null;
     version: string | null;
+    releaseKey: string | null;
   }> => {
     try {
       const resp = await fetch(`/api/app/version?t=${Date.now()}`, { cache: 'no-store' });
       if (!resp.ok) {
-        return { newer: false, downloadUrl: null, version: null };
+        return {
+          newer: false,
+          sameVersionHotfix: false,
+          downloadUrl: null,
+          version: null,
+          releaseKey: null,
+        };
       }
       const data = (await resp.json()) as VersionApiPayload;
       setLastCheckedAt(new Date().toISOString());
+
       const nextDownloadUrl = data.downloadUrl?.trim() || null;
+      const nextReleaseKey = data.desktopReleaseKey?.trim() || null;
       setDesktopDownloadUrl(nextDownloadUrl);
+      setDesktopReleaseKey(nextReleaseKey);
       if (data.releaseNotes) {
         setReleaseNotes(data.releaseNotes);
       }
-      if (data.version) {
-        setRemoteVersion(data.version);
-        const newer = isNewerSemver(data.version, APP_VERSION);
-        setRemoteUpdateAvailable(newer);
-        return { newer, downloadUrl: nextDownloadUrl, version: data.version };
+
+      // Silently apply updated remote app settings/config without touching personal user prefs
+      if (data.configVersion && data.appConfig) {
+        try {
+          const prevCfgVer = localStorage.getItem(APPLIED_CONFIG_VERSION_KEY);
+          if (prevCfgVer !== data.configVersion) {
+            localStorage.setItem(APPLIED_CONFIG_VERSION_KEY, data.configVersion);
+            localStorage.setItem(APPLIED_CONFIG_DATA_KEY, JSON.stringify(data.appConfig));
+            setConfigVersion(data.configVersion);
+          }
+        } catch {
+          // Ignore storage error
+        }
       }
-      return { newer: false, downloadUrl: nextDownloadUrl, version: null };
+
+      const remoteVer = data.version?.trim() || null;
+      let newer = false;
+      let sameVersionHotfix = false;
+
+      if (remoteVer) {
+        setRemoteVersion(remoteVer);
+        newer = isNewerSemver(remoteVer, APP_VERSION);
+        setRemoteUpdateAvailable(newer);
+
+        const sameSemver =
+          !newer &&
+          parseVersionTuple(remoteVer).join('.') === parseVersionTuple(APP_VERSION).join('.');
+        const remoteBuildId = data.buildId?.trim() || '';
+        if (sameSemver && APP_BUILD_ID && remoteBuildId && remoteBuildId !== APP_BUILD_ID) {
+          sameVersionHotfix = true;
+        }
+        setSameVersionUpdateAvailable(sameVersionHotfix);
+
+        // On Web / PWA, silently apply updates or same-version hotfixes on startup
+        if (
+          !isTauriDesktop() &&
+          autoUpdateEnabledRef.current &&
+          (newer || sameVersionHotfix) &&
+          remoteBuildId
+        ) {
+          const reloadKey = `${remoteVer}:${remoteBuildId}`;
+          setUpdateStatusMsg('Aktualisiere automatisch im Hintergrund…');
+          void triggerSilentWebReload(reloadKey);
+        }
+      }
+
+      return {
+        newer,
+        sameVersionHotfix,
+        downloadUrl: nextDownloadUrl,
+        version: remoteVer,
+        releaseKey: nextReleaseKey,
+      };
     } catch {
-      return { newer: false, downloadUrl: null, version: null };
+      return {
+        newer: false,
+        sameVersionHotfix: false,
+        downloadUrl: null,
+        version: null,
+        releaseKey: null,
+      };
     }
-  }, []);
+  }, [triggerSilentWebReload]);
 
   useEffect(() => {
     const onBeforeInstallPrompt = (event: Event) => {
@@ -167,10 +332,14 @@ export function usePWAInstall(): PWAInstallState {
       immediate: true,
       onNeedRefresh() {
         setNeedRefresh(true);
+        if (autoUpdateEnabledRef.current) {
+          void triggerSilentWebReload(`sw:${APP_VERSION}:${APP_BUILD_ID}`);
+        }
       },
       onRegisteredSW(_swUrl, registration) {
         swRegistrationRef.current = registration ?? null;
         if (registration) {
+          void registration.update();
           checkIntervalId = window.setInterval(() => {
             void registration.update();
             void fetchServerVersion();
@@ -194,7 +363,7 @@ export function usePWAInstall(): PWAInstallState {
         window.clearInterval(checkIntervalId);
       }
     };
-  }, [fetchServerVersion]);
+  }, [fetchServerVersion, triggerSilentWebReload]);
 
   const promptInstall = useCallback(async (): Promise<boolean> => {
     if (!installEvent) return false;
@@ -220,8 +389,10 @@ export function usePWAInstall(): PWAInstallState {
         setUpdateErrorMsg(
           `Neue Version v${result.version ?? ''} erkannt, aber auf dem Server ist noch kein Setup.exe-Link hinterlegt (GITHUB_REPOSITORY / DESKTOP_SETUP_URL fehlt).`,
         );
+      } else if (result.sameVersionHotfix && !isDesktopApp) {
+        setUpdateStatusMsg('Kleine Aktualisierung gefunden – wird im Hintergrund angewendet.');
       }
-      return result.newer || needRefresh;
+      return result.newer || result.sameVersionHotfix || needRefresh;
     } finally {
       setCheckingUpdates(false);
     }
@@ -236,9 +407,11 @@ export function usePWAInstall(): PWAInstallState {
       if (isTauriDesktop()) {
         resetBackendOfflineCache();
         let targetUrl = desktopDownloadUrl;
-        if (!targetUrl) {
+        let targetReleaseKey = desktopReleaseKey;
+        if (!targetUrl || !targetReleaseKey) {
           const latest = await fetchServerVersion();
-          targetUrl = latest.downloadUrl;
+          targetUrl = targetUrl || latest.downloadUrl;
+          targetReleaseKey = targetReleaseKey || latest.releaseKey;
         }
         if (!targetUrl) {
           setUpdateErrorMsg(
@@ -247,7 +420,10 @@ export function usePWAInstall(): PWAInstallState {
           return;
         }
         setUpdateStatusMsg('Lade neues Windows-Setup herunter…');
-        const outcome = await downloadAndRunDesktopUpdate(targetUrl);
+        const outcome = await downloadAndRunDesktopUpdate(targetUrl, {
+          releaseKey: targetReleaseKey,
+          silent: false,
+        });
         setUpdateStatusMsg(outcome.message);
         return;
       }
@@ -279,21 +455,27 @@ export function usePWAInstall(): PWAInstallState {
     } finally {
       setInstallingUpdate(false);
     }
-  }, [desktopDownloadUrl, fetchServerVersion, needRefresh]);
+  }, [desktopDownloadUrl, desktopReleaseKey, fetchServerVersion, needRefresh]);
 
-  const updateAvailable = needRefresh || remoteUpdateAvailable;
+  const updateAvailable = needRefresh || remoteUpdateAvailable || sameVersionUpdateAvailable;
 
   return {
     appVersion: APP_VERSION,
+    appBuildId: APP_BUILD_ID,
+    configVersion,
+    autoUpdateEnabled,
+    setAutoUpdateEnabled,
     isDesktopApp,
     canInstall: Boolean(installEvent) && !isInstalled,
     isInstalled,
     isIOS,
     needRefresh,
     remoteUpdateAvailable,
+    sameVersionUpdateAvailable,
     updateAvailable,
     remoteVersion,
     desktopDownloadUrl,
+    desktopReleaseKey,
     releaseNotes,
     checkingUpdates,
     installingUpdate,

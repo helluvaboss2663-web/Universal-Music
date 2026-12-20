@@ -601,10 +601,17 @@ async function handleLocalApiFallback(
       typeof (globalThis as { __APP_VERSION__?: string }).__APP_VERSION__ === 'string'
         ? (globalThis as { __APP_VERSION__?: string }).__APP_VERSION__!
         : '1.0.7';
+    const appBuildId =
+      typeof (globalThis as { __APP_BUILD_ID__?: string }).__APP_BUILD_ID__ === 'string'
+        ? (globalThis as { __APP_BUILD_ID__?: string }).__APP_BUILD_ID__!
+        : null;
     return jsonResponse({
       version: appVer,
+      buildId: appBuildId,
       downloadUrl:
         'https://github.com/helluvaboss2663-web/Universal-Music/releases/latest/download/Universal-Music-Setup.exe',
+      desktopReleaseKey: null,
+      desktopAsset: null,
       githubRepo: 'helluvaboss2663-web/Universal-Music',
       releaseNotes: null,
       checkedAt: new Date().toISOString(),
@@ -614,8 +621,41 @@ async function handleLocalApiFallback(
   return jsonResponse({ error: 'Offline / Backend nicht erreichbar' }, 503);
 }
 
+export async function getDesktopAutoUpdateEnabled(): Promise<boolean | null> {
+  const internals = (
+    window as unknown as {
+      __TAURI_INTERNALS__?: {
+        invoke?: <T>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
+      };
+    }
+  ).__TAURI_INTERNALS__;
+  if (!internals?.invoke) return null;
+  try {
+    return await internals.invoke<boolean>('get_auto_update_enabled');
+  } catch {
+    return null;
+  }
+}
+
+export async function setDesktopAutoUpdateEnabled(enabled: boolean): Promise<void> {
+  const internals = (
+    window as unknown as {
+      __TAURI_INTERNALS__?: {
+        invoke?: <T>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
+      };
+    }
+  ).__TAURI_INTERNALS__;
+  if (!internals?.invoke) return;
+  try {
+    await internals.invoke('set_auto_update_enabled', { enabled });
+  } catch {
+    // Older desktop build without command
+  }
+}
+
 export async function downloadAndRunDesktopUpdate(
   downloadUrl: string,
+  options?: { releaseKey?: string | null; silent?: boolean },
 ): Promise<{ mode: 'installer' | 'browser'; message: string }> {
   const cleaned = downloadUrl.trim();
   if (!/^https:\/\//i.test(cleaned)) {
@@ -632,7 +672,11 @@ export async function downloadAndRunDesktopUpdate(
 
   if (internals?.invoke) {
     try {
-      await internals.invoke<string>('download_and_run_update', { url: cleaned });
+      await internals.invoke<string>('download_and_run_update', {
+        url: cleaned,
+        releaseKey: options?.releaseKey ?? null,
+        silent: options?.silent ?? false,
+      });
       return {
         mode: 'installer',
         message: 'Setup wird gestartet – die App schließt sich zur Installation.',

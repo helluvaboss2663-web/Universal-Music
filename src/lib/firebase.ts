@@ -123,7 +123,6 @@ export function subscribeAuthState(cb: (user: User | null) => void): () => void 
   return onAuthStateChanged(auth, cb);
 }
 
-const desktopMode = isTauriDesktop();
 void setPersistence(auth, browserLocalPersistence).catch(() => {
   // Ignore persistence fallback errors
 });
@@ -298,11 +297,9 @@ export async function signInWithGoogleViaSystemBrowser(): Promise<User> {
 }
 
 export async function signInWithGoogle(): Promise<User | null> {
-  await setPersistence(auth, browserLocalPersistence).catch(() => {
-    // Continue with default persistence if browserLocalPersistence unavailable
-  });
-
-  if (desktopMode) {
+  // Check desktop environment dynamically so Tauri internals are always detected.
+  const isDesktop = isTauriDesktop();
+  if (isDesktop) {
     const tauriInternals = (
       window as unknown as {
         __TAURI_INTERNALS__?: {
@@ -315,6 +312,8 @@ export async function signInWithGoogle(): Promise<User | null> {
     }
   }
 
+  // Call signInWithPopup synchronously inside the user click handler (no prior await!)
+  // because awaiting setPersistence first drops the browser's user-gesture token and triggers auth/popup-blocked.
   try {
     const cred = await signInWithPopup(auth, googleProvider);
     return cred.user;
@@ -325,7 +324,7 @@ export async function signInWithGoogle(): Promise<User | null> {
         : '';
     // On regular web browsers, fall back to redirect if popup was blocked.
     if (
-      !desktopMode &&
+      !isDesktop &&
       (code === 'auth/popup-blocked' || code === 'auth/operation-not-supported-in-this-environment')
     ) {
       await signInWithRedirect(auth, googleProvider);

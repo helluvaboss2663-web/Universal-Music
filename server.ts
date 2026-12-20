@@ -60,6 +60,11 @@ import {
 } from './server/musicServices.ts';
 import { fetchTrackLyrics, type LyricLine } from './server/lyricsService.ts';
 import { analyzeLyricsSyncWithAI } from './server/aiLyricsSync.ts';
+import {
+  computeAppBuildId,
+  fetchLatestDesktopAssetMeta,
+  getRemoteAppConfig,
+} from './server/buildMeta.ts';
 
 dotenv.config();
 
@@ -1708,7 +1713,9 @@ app.post('/api/queue/recommendations', async (req, res) => {
   }
 });
 
-app.get('/api/app/version', (_req, res) => {
+const serverBuildId = computeAppBuildId(process.cwd());
+
+app.get('/api/app/version', async (_req, res) => {
   let version = '1.0.0';
   try {
     const pkg = JSON.parse(
@@ -1721,20 +1728,27 @@ app.get('/api/app/version', (_req, res) => {
     // Fallback to default version
   }
 
-  const githubRepo = (
-    process.env['GITHUB_REPOSITORY'] || 'helluvaboss2663-web/Universal-Music'
-  ).trim();
+  const { appConfig, configVersion } = getRemoteAppConfig();
+  const githubRepo = appConfig.githubRepo;
   const explicitSetupUrl = (process.env['DESKTOP_SETUP_URL'] || '').trim();
+  const desktopAsset = githubRepo ? await fetchLatestDesktopAssetMeta(githubRepo) : null;
   const downloadUrl = explicitSetupUrl
     ? explicitSetupUrl
-    : githubRepo
-      ? `https://github.com/${githubRepo}/releases/latest/download/Universal-Music-Setup.exe`
-      : null;
+    : desktopAsset?.downloadUrl
+      ? desktopAsset.downloadUrl
+      : githubRepo
+        ? `https://github.com/${githubRepo}/releases/latest/download/Universal-Music-Setup.exe`
+        : null;
 
   res.setHeader('Cache-Control', 'no-store');
   res.json({
     version,
+    buildId: serverBuildId,
+    configVersion,
+    appConfig,
     downloadUrl,
+    desktopReleaseKey: desktopAsset?.releaseKey || null,
+    desktopAsset,
     githubRepo: githubRepo || null,
     releaseNotes: (process.env['APP_RELEASE_NOTES'] || '').trim() || null,
     checkedAt: new Date().toISOString(),
