@@ -587,8 +587,27 @@ function getGoogleSignInOAuthConfig(): { clientId: string; clientSecret: string 
   return { clientId, clientSecret };
 }
 
+function maybeRedirectToCanonicalOAuthOrigin(
+  req: Request,
+  res: express.Response,
+): boolean {
+  const expectedOrigin = getExpectedOrigin();
+  if (!expectedOrigin.startsWith('https://')) return false;
+  const expectedHost = new URL(expectedOrigin).host.toLowerCase();
+  const forwarded = String(req.headers['x-forwarded-host'] || req.headers.host || '')
+    .split(',')[0]
+    .trim()
+    .toLowerCase();
+  if (!forwarded) return false;
+  if (forwarded.startsWith('localhost') || forwarded.startsWith('127.0.0.1')) return false;
+  if (forwarded === expectedHost) return false;
+  res.redirect(302, `${expectedOrigin}${req.originalUrl}`);
+  return true;
+}
+
 // 2. Desktop system-browser Google Sign-In pairing endpoints (must precede /api/auth/:provider/start)
 app.get('/api/auth/google-signin/start', (req, res) => {
+  if (maybeRedirectToCanonicalOAuthOrigin(req, res)) return;
   const isDesktop = req.query['desktop'] === '1';
   const openerOrigin =
     typeof req.query['opener'] === 'string' ? req.query['opener'] : undefined;
@@ -665,6 +684,7 @@ app.post('/api/auth/google-signin/claim', (req, res) => {
 
 // 2a. Top-level popup redirect endpoint (sets CSRF cookie in the exact same first-party popup jar as /auth/callback)
 app.get('/api/auth/:provider/start', (req, res) => {
+  if (maybeRedirectToCanonicalOAuthOrigin(req, res)) return;
   const rawProvider = String(req.params.provider || '').toLowerCase();
   if (!isValidOAuthProvider(rawProvider)) {
     res

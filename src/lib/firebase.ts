@@ -192,8 +192,32 @@ export async function signInWithGoogleViaSystemBrowser(): Promise<User> {
   }
 
   const pairId = createDesktopPairId();
-  const origin = getApiOrigin();
-  const startUrl = `${origin}/api/auth/google-signin/start?pair=${encodeURIComponent(pairId)}&desktop=1`;
+  let oauthOrigin = getApiOrigin();
+  try {
+    const statusResp = await fetch('/api/accounts/status', {
+      credentials: 'include',
+      cache: 'no-store',
+    });
+    if (statusResp.ok) {
+      const statusJson = (await statusResp.json()) as { oauthStartOrigin?: string };
+      const candidate = (statusJson.oauthStartOrigin || '').trim();
+      if (candidate) {
+        const parsed = new URL(candidate);
+        if (
+          parsed.protocol === 'https:' ||
+          parsed.hostname === 'localhost' ||
+          parsed.hostname === '127.0.0.1'
+        ) {
+          oauthOrigin = parsed.origin;
+        }
+      }
+    }
+  } catch {
+    // Fall back to getApiOrigin()
+  }
+
+  const startUrl = `${oauthOrigin}/api/auth/google-signin/start?pair=${encodeURIComponent(pairId)}&desktop=1`;
+  const claimUrl = `${oauthOrigin}/api/auth/google-signin/claim`;
 
   try {
     await tauriInternals.invoke('open_external_url', { url: startUrl });
@@ -218,7 +242,7 @@ export async function signInWithGoogleViaSystemBrowser(): Promise<User> {
       error?: string;
     };
     try {
-      const resp = await fetch('/api/auth/google-signin/claim', {
+      const resp = await fetch(claimUrl, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         credentials: 'include',
@@ -231,6 +255,12 @@ export async function signInWithGoogleViaSystemBrowser(): Promise<User> {
             'Desktop-Google-Anmeldung ist auf dem Server noch nicht veröffentlicht.',
           );
         }
+        if (resp.status === 403) {
+          throw createCodedAuthError(
+            'auth/google-signin-server-error',
+            'Origin-Prüfung fehlgeschlagen (403).',
+          );
+        }
         continue;
       }
       data = (await resp.json()) as typeof data;
@@ -239,7 +269,8 @@ export async function signInWithGoogleViaSystemBrowser(): Promise<User> {
         typeof err === 'object' &&
         err !== null &&
         'code' in err &&
-        String((err as { code?: unknown }).code) === 'auth/google-signin-unconfigured'
+        (String((err as { code?: unknown }).code) === 'auth/google-signin-unconfigured' ||
+          String((err as { code?: unknown }).code) === 'auth/google-signin-server-error')
       ) {
         throw err;
       }

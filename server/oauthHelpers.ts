@@ -678,6 +678,15 @@ export function deleteProviderToken(
   globalStore.__umOauthPersistFn?.(sessionId, entry);
 }
 
+function escapeHtmlText(input: string): string {
+  return input
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
 export function renderOAuthCallbackHtml(
   success: boolean,
   provider?: OAuthProviderId,
@@ -701,13 +710,14 @@ export function renderOAuthCallbackHtml(
   const safeTargetsJson = JSON.stringify(targets).replace(/</g, '\\u003c');
   const isDesktop = Boolean(options?.isDesktop);
 
+  const safeErrorDetail = errorMessage ? ` (${escapeHtmlText(errorMessage)})` : '';
   const statusText = success
     ? isDesktop
       ? provider === 'google-signin'
         ? 'Erfolgreich mit Google angemeldet! Du kannst dieses Browser-Tab jetzt schließen und zur Universal Music Desktop-App zurückkehren.'
         : 'Erfolgreich verbunden! Du kannst dieses Browser-Tab jetzt schließen und zur Universal Music Desktop-App zurückkehren.'
       : 'Verbindung erfolgreich. Dieses Fenster schließt sich automatisch.'
-    : 'Anmeldung fehlgeschlagen. Du kannst dieses Fenster schließen und es erneut versuchen.';
+    : `Anmeldung fehlgeschlagen${safeErrorDetail}. Bitte schließe dieses Fenster und versuche es erneut.`;
 
   return `<!doctype html>
 <html lang="de">
@@ -716,13 +726,14 @@ export function renderOAuthCallbackHtml(
     <title>Universal Music – OAuth</title>
     <style>
       body { font-family: system-ui, sans-serif; background: #0d1014; color: #f4f4f5; display: grid; place-items: center; min-height: 100vh; margin: 0; padding: 24px; text-align: center; }
-      p { max-width: 400px; line-height: 1.6; color: #d4d4d8; font-size: 15px; }
+      p { max-width: 440px; line-height: 1.6; color: #d4d4d8; font-size: 15px; }
     </style>
   </head>
   <body>
     <script>
       (function () {
         var msg = ${safeJson};
+        var success = ${success ? 'true' : 'false'};
         var isDesktop = ${isDesktop ? 'true' : 'false'};
         var targets = ${safeTargetsJson};
         if (window.opener && !isDesktop) {
@@ -735,7 +746,7 @@ export function renderOAuthCallbackHtml(
           setTimeout(function () {
             try { window.close(); } catch (_e) {}
           }, 250);
-        } else if (!isDesktop) {
+        } else if (success && !isDesktop) {
           setTimeout(function () {
             window.location.href = '${PUBLISHED_WEB_ORIGIN}';
           }, 1200);
