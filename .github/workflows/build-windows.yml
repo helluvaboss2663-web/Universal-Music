@@ -65,8 +65,13 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path "src-tauri/resources" | Out-Null
-          cargo build --release --manifest-path src-tauri/Cargo.toml --bin Universal-Music-Updater
-          Copy-Item -Path "src-tauri/target/release/Universal-Music-Updater.exe" -Destination "src-tauri/resources/Universal-Music-Updater.exe" -Force
+          cargo build --release --manifest-path src-tauri/updater/Cargo.toml
+          $updaterExe = "src-tauri/updater/target/release/Universal-Music-Updater.exe"
+          if (-not (Test-Path $updaterExe)) {
+            throw "Updater executable not found at $updaterExe"
+          }
+          Copy-Item -Path $updaterExe -Destination "src-tauri/resources/Universal-Music-Updater.exe" -Force
+          Write-Host "Ready: src-tauri/resources/Universal-Music-Updater.exe ($((Get-Item $updaterExe).Length) bytes)"
 
       - name: Build Windows Setup.exe
         shell: pwsh

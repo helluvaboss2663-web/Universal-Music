@@ -1,0 +1,13 @@
+[package]
+name = "universal-music-updater"
+version = "1.0.7"
+description = "Companion auto-updater for Universal Music Desktop"
+edition = "2021"
+rust-version = "1.77"
+
+[[bin]]
+name = "Universal-Music-Updater"
+path = "src/main.rs"
+
+[dependencies]
+reqwest = { version = "0.12", features = ["blocking"] }

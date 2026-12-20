@@ -57,14 +57,19 @@ fn find_main_exe(explicit: Option<String>) -> Option<PathBuf> {
         }
     }
     if let Ok(current_exe) = std::env::current_exe() {
+        let mut search_dirs = Vec::new();
         if let Some(dir) = current_exe.parent() {
-            let candidate = dir.join("Universal Music.exe");
-            if candidate.exists() {
-                return Some(candidate);
+            search_dirs.push(dir.to_path_buf());
+            if let Some(parent) = dir.parent() {
+                search_dirs.push(parent.to_path_buf());
             }
-            let alt = dir.join("universal-music.exe");
-            if alt.exists() {
-                return Some(alt);
+        }
+        for dir in search_dirs {
+            for name in ["Universal Music.exe", "universal-music.exe"] {
+                let candidate = dir.join(name);
+                if candidate.exists() {
+                    return Some(candidate);
+                }
             }
         }
     }
@@ -145,7 +150,11 @@ fn run() -> Result<(), String> {
             let pct = (downloaded * 100 / total_bytes).min(100);
             if pct != last_pct && (pct % 5 == 0 || pct == 100) {
                 last_pct = pct;
-                print!("\rFortschritt: {pct}% ({:.1} MB / {:.1} MB)   ", downloaded as f64 / 1_048_576.0, total_bytes as f64 / 1_048_576.0);
+                print!(
+                    "\rFortschritt: {pct}% ({:.1} MB / {:.1} MB)   ",
+                    downloaded as f64 / 1_048_576.0,
+                    total_bytes as f64 / 1_048_576.0
+                );
                 let _ = std::io::stdout().flush();
             }
         }

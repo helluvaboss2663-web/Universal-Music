@@ -7,3 +7,5 @@ coverage/
 .env*
 !.env.example
 .um-sessions/
+src-tauri/updater/target/
+src-tauri/resources/
