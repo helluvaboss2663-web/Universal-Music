@@ -313,9 +313,9 @@ export function HateOrLoveView({
       if (tugTimerRef.current !== null) window.clearTimeout(tugTimerRef.current);
       if (exitTimerRef.current !== null) window.clearTimeout(exitTimerRef.current);
 
-      const finishExit = () => {
+      const finishExit = (durationMs: number) => {
         applyCardVisuals(endX, endY, {
-          transition: 'transform 380ms cubic-bezier(0.16, 1, 0.3, 1), opacity 320ms ease-out',
+          transition: `transform ${durationMs}ms cubic-bezier(0.22, 1, 0.36, 1), opacity ${Math.max(240, Math.round(durationMs * 0.88))}ms ease-out`,
           fadeActive: true,
           forceDir: verdict === 'love' ? 'right' : 'left',
         });
@@ -328,21 +328,22 @@ export function HateOrLoveView({
           onSwipe(card, verdict);
           setDeck((prev) => prev.filter((item) => item.id !== card.id));
           exitingRef.current = false;
-        }, 340);
+        }, durationMs);
       };
 
       if (fromButton) {
-        // Phase 1: Soft red/green wash + gentle pull left/right so the action feels alive and tactile
+        // Phase 1 (180ms): Soft red/green wash + gentle pull left/right -> Phase 2 (470ms) = 650ms total
         applyCardVisuals(dir * 52, 6, {
-          transition: 'transform 160ms cubic-bezier(0.22, 1, 0.36, 1)',
+          transition: 'transform 180ms cubic-bezier(0.22, 1, 0.36, 1)',
           forceDir: verdict === 'love' ? 'right' : 'left',
         });
         tugTimerRef.current = window.setTimeout(() => {
           tugTimerRef.current = null;
-          finishExit();
-        }, 140);
+          finishExit(470);
+        }, 180);
       } else {
-        finishExit();
+        // Drag release exit: smooth 650ms glide
+        finishExit(650);
       }
     },
     [activeCard, applyCardVisuals, onSwipe],

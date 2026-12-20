@@ -11,6 +11,10 @@ interface SpotifyPlayerState {
       id?: string;
       name?: string;
     };
+    previous_tracks?: Array<{
+      id?: string;
+      name?: string;
+    }>;
   };
 }
 
@@ -103,6 +107,11 @@ export class SpotifySdkController {
   private deviceId: string | null = null;
   private ready = false;
   private onUpdate: (update: SdkStateUpdate) => void;
+  private lastTrackId: string | null = null;
+  private lastPositionMs = 0;
+  private lastDurationMs = 0;
+  private lastWasPlaying = false;
+  private lastEndedAt = 0;
 
   constructor(onUpdate: (update: SdkStateUpdate) => void) {
     this.onUpdate = onUpdate;
@@ -165,11 +174,41 @@ export class SpotifySdkController {
       player.addListener('player_state_changed', (payload) => {
         const state = payload as SpotifyPlayerState | null;
         if (!state) return;
+        const currentId = state.track_window?.current_track?.id ?? null;
+        const prevIds = (state.track_window?.previous_tracks ?? []).map((t) => t.id);
+        const pos = state.position ?? 0;
+        const dur = state.duration ?? 0;
+        const isPlaying = !state.paused;
+
+        // Detect natural end of track in Spotify Web Playback SDK:
+        // SDK emits paused=true & position=0 (with previous track matching our lastTrackId or position reaching near end)
+        const now = Date.now();
+        const reachedEnd =
+          this.lastWasPlaying &&
+          state.paused &&
+          pos === 0 &&
+          this.lastDurationMs > 0 &&
+          (this.lastPositionMs >= Math.max(0, this.lastDurationMs - 2500) ||
+            (this.lastTrackId !== null && prevIds.includes(this.lastTrackId)));
+
+        const ended = reachedEnd && now - this.lastEndedAt > 1200;
+        if (ended) {
+          this.lastEndedAt = now;
+        }
+
+        if (currentId !== this.lastTrackId) {
+          this.lastTrackId = currentId;
+        }
+        this.lastPositionMs = pos;
+        if (dur > 0) this.lastDurationMs = dur;
+        this.lastWasPlaying = isPlaying;
+
         this.onUpdate({
           ready: this.ready,
-          isPlaying: !state.paused,
-          positionMs: state.position ?? 0,
-          durationMs: state.duration ?? 0,
+          isPlaying,
+          positionMs: pos,
+          durationMs: dur,
+          ended,
         });
       });
 

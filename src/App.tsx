@@ -58,6 +58,7 @@ import {
   syncSwipeUpsert,
 } from './lib/firebase';
 import { buildClientDedupKey, buildTasteProfile } from './lib/tasteEngine';
+import { BOOST_OFF_GAIN, FLAT_EQ_BANDS, UmAudioEngine, normalizeEqBands } from './lib/audioEngine';
 import { SpotifySdkController, extractSpotifyTrackUri } from './lib/spotifySdk';
 import { YouTubePlayerController, extractYouTubeVideoId } from './lib/youtubePlayer';
 import { getCopy } from './lib/i18n';
@@ -105,11 +106,11 @@ function getScopedStorageKey(baseKey: string, uid: string | null | undefined): s
   return uid ? `${baseKey}__uid_${uid}` : baseKey;
 }
 
-const BOOST_OFF_GAIN = 0.42;
-
-function getEffectiveVolume(audio: AudioSettings): number {
+function getEffectiveVolume(audio: AudioSettings, webAudioActive = false): number {
   if (audio.muted) return 0;
-  const gain = audio.boostPlus ? 1 : BOOST_OFF_GAIN;
+  // When Web Audio API engine is attached, Boost+ is handled cleanly by GainNode + safety limiter (no bass boost).
+  // Otherwise scale linear player volume cleanly.
+  const gain = webAudioActive ? 1 : audio.boostPlus ? 1 : BOOST_OFF_GAIN;
   return Math.max(0, Math.min(1, audio.volume * gain));
 }
 
@@ -119,6 +120,10 @@ const DEFAULT_AUDIO: AudioSettings = {
   autoPlayNext: true,
   country: 'DE',
   boostPlus: false,
+  audioQuality: 'high',
+  eqEnabled: false,
+  eqPreset: 'flat',
+  eqBands: [...FLAT_EQ_BANDS],
   showYoutubeVideo: false,
   shuffle: false,
   repeatMode: 'off',
@@ -749,29 +754,37 @@ export default function App() {
       })();
     });
 
-    void consumeGoogleRedirectResult().catch((err) => {
-      if (!active) return;
-      const code =
-        typeof err === 'object' && err !== null && 'code' in err
-          ? String((err as { code?: unknown }).code || '')
-          : '';
-      const msg = err instanceof Error ? err.message : '';
-      const combined = `${code} ${msg}`;
-      if (combined.includes('unauthorized-domain')) {
-        const host = window.location.hostname || 'tauri.localhost';
-        setAuthError(
-          langRef.current === 'de'
-            ? `Diese Desktop-Adresse („${host}“) ist in Firebase Auth noch nicht freigegeben. Füge „${host}“ unter Authentication → Settings → Authorized domains hinzu.`
-            : `This desktop origin (“${host}”) is not authorized in Firebase Auth yet.`,
-        );
-      } else if (code || msg) {
-        setAuthError(
-          langRef.current === 'de'
-            ? `Google-Anmeldung fehlgeschlagen (${code || msg}).`
-            : `Google sign-in failed (${code || msg}).`,
-        );
-      }
-    });
+    void consumeGoogleRedirectResult()
+      .then((redirectUser) => {
+        if (!active || !redirectUser) return;
+        setAuthUser(redirectUser);
+        setAuthError(null);
+        setSettingsTab('general');
+        setPage('settings');
+      })
+      .catch((err) => {
+        if (!active) return;
+        const code =
+          typeof err === 'object' && err !== null && 'code' in err
+            ? String((err as { code?: unknown }).code || '')
+            : '';
+        const msg = err instanceof Error ? err.message : '';
+        const combined = `${code} ${msg}`;
+        if (combined.includes('unauthorized-domain')) {
+          const host = window.location.hostname || 'tauri.localhost';
+          setAuthError(
+            langRef.current === 'de'
+              ? `Diese Desktop-Adresse („${host}“) ist in Firebase Auth noch nicht freigegeben. Füge „${host}“ unter Authentication → Settings → Authorized domains hinzu.`
+              : `This desktop origin (“${host}”) is not authorized in Firebase Auth yet.`,
+          );
+        } else if (code || msg) {
+          setAuthError(
+            langRef.current === 'de'
+              ? `Google-Anmeldung fehlgeschlagen (${code || msg}).`
+              : `Google sign-in failed (${code || msg}).`,
+          );
+        }
+      });
 
     return () => {
       active = false;
@@ -1251,20 +1264,41 @@ export default function App() {
     return () => window.clearInterval(syncTimer);
   }, [playbackMode, isPlaying]);
 
-  // Sync volume & mute to HTML5 audio, Spotify SDK, and YouTube IFrame Player
+  const audioEngineRef = useRef<UmAudioEngine | null>(null);
+  const lastEndedAtRef = useRef(0);
+  const pendingAutoPlayRef = useRef(false);
+
+  // Sync volume, mute, 10-band EQ & Boost+ (loudness only) to HTML5 audio, Spotify SDK, and YouTube IFrame Player
   useEffect(() => {
-    const level = getEffectiveVolume(audio);
+    const engine = audioEngineRef.current;
+    const webAudioActive = Boolean(engine?.isActive);
+    const htmlLevel = getEffectiveVolume(audio, webAudioActive);
+    const externalLevel = getEffectiveVolume(audio, false);
     if (audioRef.current) {
-      audioRef.current.volume = level;
+      audioRef.current.volume = htmlLevel;
       audioRef.current.muted = audio.muted;
     }
+    if (engine?.isActive) {
+      engine.update({
+        eqEnabled: Boolean(audio.eqEnabled),
+        bands: normalizeEqBands(audio.eqBands),
+        boostPlus: Boolean(audio.boostPlus),
+      });
+    }
     if (sdkRef.current && spotifySdkReady) {
-      void sdkRef.current.setVolume(level);
+      void sdkRef.current.setVolume(externalLevel);
     }
     if (ytRef.current) {
-      ytRef.current.setAudio(level, audio.muted);
+      ytRef.current.setAudio(externalLevel, audio.muted);
     }
-  }, [audio.volume, audio.muted, audio.boostPlus, spotifySdkReady]);
+  }, [
+    audio.volume,
+    audio.muted,
+    audio.boostPlus,
+    audio.eqEnabled,
+    audio.eqBands,
+    spotifySdkReady,
+  ]);
 
   const recordPlayedTrack = useCallback((track: TrackItem) => {
     const nowIso = new Date().toISOString();
@@ -1453,18 +1487,40 @@ export default function App() {
         if (expectedDurationMs && expectedDurationMs > 0) {
           setDuration(expectedDurationMs / 1000);
         }
-        audioRef.current.src = url;
-        audioRef.current.volume = volumeRef.current;
-        audioRef.current.muted = audio.muted;
-        audioRef.current.load();
+        const el = audioRef.current;
+        const canTryCors = !audioEngineRef.current;
+        if (canTryCors) {
+          el.crossOrigin = 'anonymous';
+        }
+        el.src = url;
+        el.volume = getEffectiveVolume(audio, Boolean(audioEngineRef.current?.isActive));
+        el.muted = audio.muted;
+        el.load();
         try {
-          await audioRef.current.play();
+          await el.play();
           if (reqId === playRequestIdRef.current) {
             setIsPlaying(true);
             recordPlayedTrack(track);
           }
           return true;
         } catch {
+          // If the remote audio host doesn't send CORS headers, retry immediately without crossOrigin
+          if (canTryCors && el.crossOrigin) {
+            el.removeAttribute('crossorigin');
+            el.src = url;
+            el.volume = volumeRef.current;
+            el.load();
+            try {
+              await el.play();
+              if (reqId === playRequestIdRef.current) {
+                setIsPlaying(true);
+                recordPlayedTrack(track);
+              }
+              return true;
+            } catch {
+              // Fall through to standard error below
+            }
+          }
           if (reqId === playRequestIdRef.current) {
             setIsPlaying(false);
             setAudioError(t.player.audioError);
@@ -1967,6 +2023,10 @@ export default function App() {
   }, [currentQueueIndex, playTrack, playableIndices, queue, restartCurrentTrack]);
 
   const handleTrackEnded = useCallback(() => {
+    const now = Date.now();
+    if (now - lastEndedAtRef.current < 450) return;
+    lastEndedAtRef.current = now;
+
     const mode: RepeatMode = audio.repeatMode ?? 'off';
     if (mode === 'one') {
       restartCurrentTrack();
@@ -1984,13 +2044,16 @@ export default function App() {
     }
 
     const hasSequentialNext =
-      currentQueueIndex >= 0 && currentQueueIndex < playableIndices.length - 1;
+      currentQueueIndex >= 0
+        ? playableIndices.some((idx) => idx > currentQueueIndex)
+        : playableIndices.length > 0;
+
+    if (hasSequentialNext && (audio.autoPlayNext !== false || autoQueueEnabled)) {
+      playNext(true);
+      return;
+    }
 
     if (autoQueueEnabled) {
-      if (hasSequentialNext) {
-        playNext(true);
-        return;
-      }
       // Queue finished: fetch fresh taste-matched songs and immediately play the next track
       void fetchAndMixRef.current({
         replaceAutoSuggested: false,
@@ -2000,15 +2063,9 @@ export default function App() {
       return;
     }
 
-    if (audio.autoPlayNext && playableIndices.length > 0) {
-      if (shuffleEnabled && playableIndices.length > 1) {
-        playNext(true);
-        return;
-      }
-      if (hasSequentialNext) {
-        playNext(true);
-        return;
-      }
+    if (audio.autoPlayNext !== false && shuffleEnabled && playableIndices.length > 1) {
+      playNext(true);
+      return;
     }
     setIsPlaying(false);
   }, [
@@ -2054,6 +2111,9 @@ export default function App() {
       count?: number;
       autoPlayFirst?: boolean;
     }) => {
+      if (options?.autoPlayFirst) {
+        pendingAutoPlayRef.current = true;
+      }
       if (queueMixInFlightRef.current) return;
       queueMixInFlightRef.current = true;
       setQueueMixing(true);
@@ -2148,10 +2208,12 @@ export default function App() {
           return Array.from(new Set([...base, ...incoming.map((t) => t.id)]));
         });
 
-        if (options?.autoPlayFirst && incoming[0]) {
+        if ((options?.autoPlayFirst || pendingAutoPlayRef.current) && incoming[0]) {
+          pendingAutoPlayRef.current = false;
           void playTrack(incoming[0]);
         }
       } catch {
+        pendingAutoPlayRef.current = false;
         // Ignore transient network errors during background queue mixing
       } finally {
         queueMixInFlightRef.current = false;
@@ -2702,6 +2764,20 @@ export default function App() {
       {/* Hidden HTML5 Audio element for direct preview & SoundCloud HLS streaming */}
       <audio
         ref={audioRef}
+        onPlay={(e) => {
+          if (!audioEngineRef.current && e.currentTarget.crossOrigin) {
+            const engine = new UmAudioEngine();
+            if (engine.attach(e.currentTarget)) {
+              audioEngineRef.current = engine;
+              engine.update({
+                eqEnabled: Boolean(audio.eqEnabled),
+                bands: normalizeEqBands(audio.eqBands),
+                boostPlus: Boolean(audio.boostPlus),
+              });
+            }
+          }
+          audioEngineRef.current?.resume();
+        }}
         onTimeUpdate={(e) => {
           if (
             playbackModeRef.current === 'preview' ||
@@ -2819,14 +2895,16 @@ export default function App() {
             })}
           </nav>
 
-          <PWAInstallBanner
-            lang={lang}
-            pwa={pwa}
-            onOpenSettings={() => {
-              setSettingsTab('general');
-              setPage('settings');
-            }}
-          />
+          {pwa.updateAvailable && (
+            <PWAInstallBanner
+              lang={lang}
+              pwa={pwa}
+              onOpenSettings={() => {
+                setSettingsTab('general');
+                setPage('settings');
+              }}
+            />
+          )}
         </aside>
 
         {/* Mobile Drawer */}
@@ -2873,17 +2951,19 @@ export default function App() {
                 })}
               </nav>
 
-              <div className="mt-auto">
-                <PWAInstallBanner
-                  lang={lang}
-                  pwa={pwa}
-                  onOpenSettings={() => {
-                    setSettingsTab('general');
-                    setPage('settings');
-                    setMobileMenuOpen(false);
-                  }}
-                />
-              </div>
+              {pwa.updateAvailable && (
+                <div className="mt-auto">
+                  <PWAInstallBanner
+                    lang={lang}
+                    pwa={pwa}
+                    onOpenSettings={() => {
+                      setSettingsTab('general');
+                      setPage('settings');
+                      setMobileMenuOpen(false);
+                    }}
+                  />
+                </div>
+              )}
             </aside>
           </div>
         )}

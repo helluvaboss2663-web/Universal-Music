@@ -106,11 +106,51 @@ fn open_external_url(app: tauri::AppHandle, url: String) -> Result<(), String> {
         .map_err(|e| e.to_string())
 }
 
+#[cfg(target_os = "windows")]
+fn try_launch_companion_updater(app: &tauri::AppHandle, url: &str) -> bool {
+    let Ok(current_exe) = std::env::current_exe() else {
+        return false;
+    };
+    let Some(dir) = current_exe.parent() else {
+        return false;
+    };
+    let candidates = [
+        dir.join("Universal-Music-Updater.exe"),
+        dir.join("resources").join("Universal-Music-Updater.exe"),
+    ];
+    for candidate in candidates {
+        if candidate.exists() {
+            let spawned = std::process::Command::new(&candidate)
+                .args([
+                    "--url",
+                    url,
+                    "--relaunch",
+                    &current_exe.to_string_lossy(),
+                ])
+                .spawn();
+            if spawned.is_ok() {
+                let app_to_exit = app.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_millis(450));
+                    app_to_exit.exit(0);
+                });
+                return true;
+            }
+        }
+    }
+    false
+}
+
 #[tauri::command]
 async fn download_and_run_update(app: tauri::AppHandle, url: String) -> Result<String, String> {
     let cleaned = url.trim().to_string();
     if !is_allowed_update_url(&cleaned) {
         return Err("Download-Quelle nicht erlaubt.".to_string());
+    }
+
+    #[cfg(target_os = "windows")]
+    if try_launch_companion_updater(&app, &cleaned) {
+        return Ok("updater-exe".to_string());
     }
 
     let client = reqwest::Client::builder()

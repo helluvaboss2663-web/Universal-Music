@@ -12,26 +12,29 @@ import {
   RefreshCw,
   ShieldAlert,
   ShieldCheck,
+  SlidersHorizontal,
   Trash2,
   Upload,
   Volume2,
-  Zap,
 } from 'lucide-react';
 import { useRef, useState } from 'react';
 import type { PWAInstallState } from '../hooks/usePWAInstall';
 import type {
   AccountsStatusResponse,
+  AudioQuality,
   AudioSettings,
   Language,
   MusicPlatformId,
 } from '../types';
+import { AUDIO_QUALITY_OPTIONS } from '../lib/audioEngine';
 import { getCopy } from '../lib/i18n';
 import { ALL_PLATFORM_IDS } from '../lib/presets';
 import { AccountsView } from './AccountsView';
+import { EqualizerTab } from './EqualizerTab';
 import { DesktopInstallerCard } from './PWAInstallButton';
 import { PlatformMark } from './PlatformMark';
 
-export type SettingsTab = 'general' | 'platforms';
+export type SettingsTab = 'general' | 'equalizer' | 'platforms';
 
 interface SettingsViewProps {
   lang: Language;
@@ -186,6 +189,18 @@ export function SettingsView({
           </button>
           <button
             type="button"
+            onClick={() => onTabChange('equalizer')}
+            className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-medium um-radius-sm transition-colors whitespace-nowrap um-accent-ring ${
+              activeTab === 'equalizer'
+                ? 'bg-[var(--um-panel-elevated)] text-[var(--um-text-primary)] shadow-sm'
+                : 'text-[var(--um-text-secondary)] hover:text-[var(--um-text-primary)]'
+            }`}
+          >
+            <SlidersHorizontal className="w-3.5 h-3.5" />
+            <span>Equalizer</span>
+          </button>
+          <button
+            type="button"
             onClick={() => onTabChange('platforms')}
             className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-medium um-radius-sm transition-colors whitespace-nowrap um-accent-ring ${
               activeTab === 'platforms'
@@ -212,6 +227,8 @@ export function SettingsView({
           onRefresh={onRefreshAccounts}
           embedded
         />
+      ) : activeTab === 'equalizer' ? (
+        <EqualizerTab lang={lang} audio={audio} onAudioChange={onAudioChange} />
       ) : (
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-6 items-start">
           {/* Language & Region */}
@@ -289,46 +306,64 @@ export function SettingsView({
             </div>
           </section>
 
-          {/* Audio & Playback (including Boost+) */}
+          {/* Audio & Playback */}
           <section className="um-glass um-radius p-6 space-y-5">
             <h2 className="text-sm font-semibold text-[var(--um-text-primary)] flex items-center gap-2">
               <Volume2 className="w-4 h-4 um-accent-text" />
               <span>{t.settings.audio}</span>
             </h2>
 
-            {/* Boost+ Switch */}
-            <div className="flex items-start justify-between gap-4 p-3.5 um-radius-sm bg-black/15 dark:bg-white/[0.04] border border-[var(--um-border)]">
-              <div className="space-y-1 min-w-0">
-                <div className="flex items-center gap-1.5 text-sm font-semibold text-[var(--um-text-primary)]">
-                  <Zap
-                    className={`w-4 h-4 shrink-0 ${
-                      audio.boostPlus ? 'um-accent-text' : 'text-[var(--um-text-muted)]'
-                    }`}
-                  />
-                  <span>{t.settings.boostPlus}</span>
+            {/* Audio Quality Selector */}
+            <div className="space-y-2">
+              <label
+                htmlFor="um-audio-quality"
+                className="text-xs font-medium text-[var(--um-text-secondary)] block"
+              >
+                {lang === 'de' ? 'Streaming-Qualität' : 'Streaming Quality'}
+              </label>
+              <select
+                id="um-audio-quality"
+                value={audio.audioQuality || 'high'}
+                onChange={(e) =>
+                  onAudioChange({ audioQuality: e.target.value as AudioQuality })
+                }
+                className="w-full h-10 px-3 um-radius-sm bg-black/20 dark:bg-black/40 border border-[var(--um-border)] text-sm text-[var(--um-text-primary)] focus:outline-none focus:border-[var(--um-accent)]"
+              >
+                {AUDIO_QUALITY_OPTIONS.map((opt) => (
+                  <option key={opt.id} value={opt.id} className="bg-[#11151d] text-zinc-100">
+                    {`${lang === 'de' ? opt.labelDe : opt.labelEn} (${opt.bitrateLabel})`}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            {/* Shortcut to Equalizer & Boost+ */}
+            <div className="flex items-center justify-between gap-3 p-3 um-radius-sm bg-black/15 dark:bg-white/[0.04] border border-[var(--um-border)]">
+              <div className="min-w-0">
+                <div className="text-xs font-semibold text-[var(--um-text-primary)]">
+                  Equalizer &amp; Boost+
                 </div>
-                <p className="text-xs text-[var(--um-text-secondary)] leading-relaxed">
-                  {t.settings.boostPlusDesc}
-                </p>
+                <div className="text-[11px] text-[var(--um-text-muted)]">
+                  {audio.boostPlus
+                    ? lang === 'de'
+                      ? 'Boost+ aktiv (nur Lautstärke)'
+                      : 'Boost+ active (loudness only)'
+                    : audio.eqEnabled
+                      ? lang === 'de'
+                        ? 'Equalizer aktiv'
+                        : 'Equalizer active'
+                      : lang === 'de'
+                        ? 'Klangregler & reine Lautstärke-Verstärkung'
+                        : 'Tone sliders & pure volume boost'}
+                </div>
               </div>
               <button
                 type="button"
-                role="switch"
-                aria-checked={Boolean(audio.boostPlus)}
-                onClick={() => onAudioChange({ boostPlus: !audio.boostPlus })}
-                className={`px-3.5 py-1.5 um-radius-sm text-xs font-semibold border transition-colors whitespace-nowrap shrink-0 um-accent-ring ${
-                  audio.boostPlus
-                    ? 'um-accent-bg text-[#090b0f] border-transparent'
-                    : 'border-[var(--um-border-strong)] text-[var(--um-text-muted)] hover:text-[var(--um-text-primary)]'
-                }`}
+                onClick={() => onTabChange('equalizer')}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 um-radius-sm border border-[var(--um-border)] text-xs font-medium text-[var(--um-text-primary)] um-hover-surface whitespace-nowrap shrink-0 um-accent-ring"
               >
-                {audio.boostPlus
-                  ? lang === 'de'
-                    ? 'Aktiv'
-                    : 'On'
-                  : lang === 'de'
-                    ? 'Aus'
-                    : 'Off'}
+                <SlidersHorizontal className="w-3.5 h-3.5 um-accent-text" />
+                <span>{lang === 'de' ? 'Öffnen' : 'Open'}</span>
               </button>
             </div>
 
@@ -432,13 +467,6 @@ export function SettingsView({
               <span>{t.settings.privacyNote}</span>
             </div>
           </section>
-
-          {/* Windows Desktop App, Setup.exe & Auto-Update */}
-          <DesktopInstallerCard
-            lang={lang}
-            pwa={pwa}
-            onOpenPlatforms={() => onTabChange('platforms')}
-          />
 
           {/* Account Sign-In (Email, Google, Spotify, SoundCloud, Apple Music) + User ID & Admin */}
           <section className="um-glass um-radius p-6 space-y-5 lg:col-span-2">
@@ -871,6 +899,24 @@ export function SettingsView({
               </div>
             )}
           </section>
+
+          {/* Windows Desktop App, Setup.exe & Auto-Update — very bottom of Settings */}
+          <div className="lg:col-span-2 space-y-3">
+            <DesktopInstallerCard
+              lang={lang}
+              pwa={pwa}
+              onOpenPlatforms={() => onTabChange('platforms')}
+            />
+            <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 um-radius-sm border border-[var(--um-border)] bg-black/15 dark:bg-white/[0.03] text-xs text-[var(--um-text-secondary)]">
+              <span className="inline-flex items-center gap-2 font-medium text-[var(--um-text-primary)]">
+                <Download className="w-3.5 h-3.5 um-accent-text shrink-0" />
+                <span>{pwa.isInstalled ? t.desktop.installedShort : t.desktop.setupShort}</span>
+              </span>
+              <span className="font-mono-num text-[11px] text-[var(--um-text-muted)]">
+                v{pwa.appVersion}
+              </span>
+            </div>
+          </div>
         </div>
       )}
     </div>

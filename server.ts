@@ -5,15 +5,20 @@ import express, { type Request } from 'express';
 import cookieParser from 'cookie-parser';
 import { getApp, getApps, initializeApp } from 'firebase-admin/app';
 import { getAuth as getAdminAuth, type Auth as AdminAuth } from 'firebase-admin/auth';
+import { getFirestore as getAdminFirestore } from 'firebase-admin/firestore';
 import { createServer as createViteServer } from 'vite';
 import {
   SESSION_COOKIE_NAME,
+  SESSION_TTL_MS,
   STATE_COOKIE_NAME,
+  configureExternalSessionStore,
   consumeOAuthState,
   consumeSessionClaimCode,
   createOAuthState,
   createSessionClaimCode,
+  decryptSessionPayload,
   deleteProviderToken,
+  encryptSessionPayload,
   fulfillOAuthPairError,
   fulfillOAuthPairSuccess,
   generatePkcePair,
@@ -21,6 +26,8 @@ import {
   getOrCreateSessionId,
   getProviderToken,
   getRedirectUri,
+  hashSessionId,
+  hydrateSessionIfMissing,
   isAllowedRequestOrigin,
   mergeOrKeepSession,
   pollOAuthPair,
@@ -28,6 +35,7 @@ import {
   renderOAuthCallbackHtml,
   saveProviderToken,
   type OAuthProviderId,
+  type ProviderTokenRecord,
 } from './server/oauthHelpers.ts';
 import {
   fetchAppleMusicDiscovery,
@@ -130,6 +138,22 @@ function loadFirebaseProjectId(): string | null {
   }
 }
 
+function loadFirebaseConfigMeta(): { projectId: string | null; databaseId: string | null } {
+  try {
+    const configPath = path.resolve('firebase-applet-config.json');
+    if (!fs.existsSync(configPath)) return { projectId: null, databaseId: null };
+    const raw = JSON.parse(fs.readFileSync(configPath, 'utf8')) as {
+      projectId?: string;
+      firestoreDatabaseId?: string;
+    };
+    const projectId =
+      raw.projectId && raw.projectId !== 'remixed-project-id' ? raw.projectId : null;
+    return { projectId, databaseId: raw.firestoreDatabaseId || null };
+  } catch {
+    return { projectId: null, databaseId: null };
+  }
+}
+
 let cachedAdminAuth: AdminAuth | null | undefined;
 function getFirebaseAdminAuth(): AdminAuth | null {
   if (cachedAdminAuth !== undefined) return cachedAdminAuth;
@@ -147,6 +171,97 @@ function getFirebaseAdminAuth(): AdminAuth | null {
     cachedAdminAuth = null;
     return null;
   }
+}
+
+// Optional durable encrypted session store via Firebase Admin Firestore (survives Cloud Run restarts)
+function initDurableOAuthStore(): void {
+  const { projectId, databaseId } = loadFirebaseConfigMeta();
+  if (!projectId) return;
+  try {
+    const firebaseAdminApp = getApps().length ? getApp() : initializeApp({ projectId });
+    const adminDb = databaseId
+      ? getAdminFirestore(firebaseAdminApp, databaseId)
+      : getAdminFirestore(firebaseAdminApp);
+
+    configureExternalSessionStore({
+      persist(sessionId, entry) {
+        const docId = hashSessionId(sessionId);
+        const ref = adminDb.collection('oauthSessions').doc(docId);
+        if (!entry) {
+          void ref.delete().catch(() => {});
+          return;
+        }
+        const encrypted = encryptSessionPayload(entry);
+        void ref
+          .set({ payload: encrypted, expiresAt: entry.expiresAt, updatedAt: Date.now() })
+          .catch(() => {});
+      },
+      async load(sessionId) {
+        const docId = hashSessionId(sessionId);
+        const snap = await adminDb.collection('oauthSessions').doc(docId).get();
+        if (!snap.exists) return null;
+        const data = snap.data() as { payload?: string } | undefined;
+        if (!data?.payload) return null;
+        return decryptSessionPayload<{
+          providers: Partial<Record<OAuthProviderId, ProviderTokenRecord>>;
+          expiresAt: number;
+        }>(data.payload);
+      },
+    });
+  } catch {
+    // Fall back gracefully to local encrypted disk session store
+  }
+}
+initDurableOAuthStore();
+
+async function refreshSpotifyTokenIfNeeded(
+  sid: string | undefined,
+): Promise<ProviderTokenRecord | undefined> {
+  if (!sid) return undefined;
+  const record = getProviderToken(sid, 'spotify');
+  if (!record) return undefined;
+  if (record.expiresAt > Date.now() + 60_000 || !record.refreshToken) {
+    return record;
+  }
+  const clientId = process.env['SPOTIFY_CLIENT_ID'] || '';
+  const clientSecret = process.env['SPOTIFY_CLIENT_SECRET'] || '';
+  if (!clientId || !clientSecret) return record;
+  try {
+    const basicAuth = Buffer.from(`${clientId}:${clientSecret}`, 'utf8').toString('base64');
+    const refreshResp = await fetch('https://accounts.spotify.com/api/token', {
+      method: 'POST',
+      headers: {
+        Authorization: `Basic ${basicAuth}`,
+        'Content-Type': 'application/x-www-form-urlencoded',
+        Accept: 'application/json',
+      },
+      body: new URLSearchParams({
+        grant_type: 'refresh_token',
+        refresh_token: record.refreshToken,
+      }),
+      signal: AbortSignal.timeout(8000),
+    });
+    if (refreshResp.ok) {
+      const refreshed = (await refreshResp.json()) as {
+        access_token?: string;
+        refresh_token?: string;
+        expires_in?: number;
+      };
+      if (refreshed.access_token) {
+        const updated: ProviderTokenRecord = {
+          ...record,
+          accessToken: refreshed.access_token,
+          refreshToken: refreshed.refresh_token || record.refreshToken,
+          expiresAt: Date.now() + (refreshed.expires_in ?? 3600) * 1000,
+        };
+        saveProviderToken(sid, 'spotify', updated);
+        return updated;
+      }
+    }
+  } catch {
+    // Keep existing record so transient network hiccups don't force disconnect
+  }
+  return record;
 }
 
 function getAllowedAdminEmails(): Set<string> {
@@ -206,12 +321,13 @@ app.get('/api/admin/me', async (req, res) => {
 app.get('/api/accounts/status', async (req, res) => {
   res.setHeader('Cache-Control', 'no-store');
   const sid = req.cookies?.[SESSION_COOKIE_NAME] as string | undefined;
+  await hydrateSessionIfMissing(sid);
   const configured = getConfiguredStatus();
 
   const adminUser = await getVerifiedFirebaseAdmin(req);
   const showAdminDetails = adminUser.isAdmin && req.query['admin'] === '1';
 
-  const spotifyToken = getProviderToken(sid, 'spotify');
+  const spotifyToken = await refreshSpotifyTokenIfNeeded(sid);
   const soundcloudToken = getProviderToken(sid, 'soundcloud');
   const youtubeToken = getProviderToken(sid, 'youtube');
   const deezerToken = getProviderToken(sid, 'deezer');
@@ -404,8 +520,10 @@ function buildOAuthStartUrl(
       response_type: 'code',
       client_id: clientId,
       redirect_uri: redirectUri,
-      scope: 'https://www.googleapis.com/auth/youtube.readonly profile',
+      scope:
+        'openid https://www.googleapis.com/auth/userinfo.profile https://www.googleapis.com/auth/youtube.readonly',
       access_type: 'offline',
+      include_granted_scopes: 'true',
       prompt: 'consent',
       state,
     });
@@ -819,7 +937,7 @@ app.get(['/auth/callback', '/auth/callback/'], async (req, res) => {
 
     res.cookie(SESSION_COOKIE_NAME, sessionId, {
       ...SESSION_COOKIE_OPTIONS,
-      maxAge: 7 * 24 * 60 * 60 * 1000,
+      maxAge: SESSION_TTL_MS,
     });
     const claimCode = createSessionClaimCode(sessionId, provider);
     fulfillOAuthPairSuccess(pairIdHash, claimCode, provider);
@@ -861,7 +979,7 @@ app.post('/api/auth/claim-session', (req, res) => {
   const finalSid = mergeOrKeepSession(existingSid, claimed.sessionId);
   res.cookie(SESSION_COOKIE_NAME, finalSid, {
     ...SESSION_COOKIE_OPTIONS,
-    maxAge: 7 * 24 * 60 * 60 * 1000,
+    maxAge: SESSION_TTL_MS,
   });
   res.json({ ok: true, provider: claimed.provider });
 });
@@ -895,7 +1013,7 @@ app.post('/api/auth/claim-pair', (req, res) => {
   const finalSid = mergeOrKeepSession(existingSid, claimed.sessionId);
   res.cookie(SESSION_COOKIE_NAME, finalSid, {
     ...SESSION_COOKIE_OPTIONS,
-    maxAge: 7 * 24 * 60 * 60 * 1000,
+    maxAge: SESSION_TTL_MS,
   });
   res.json({ ready: true, ok: true, provider: claimed.provider });
 });
@@ -920,52 +1038,11 @@ app.post('/api/auth/:provider/logout', (req, res) => {
 app.get('/api/auth/spotify/sdk-token', async (req, res) => {
   res.setHeader('Cache-Control', 'no-store');
   const sid = req.cookies?.[SESSION_COOKIE_NAME] as string | undefined;
-  const record = getProviderToken(sid, 'spotify');
+  await hydrateSessionIfMissing(sid);
+  const record = await refreshSpotifyTokenIfNeeded(sid);
   if (!record || !sid) {
     res.status(401).json({ error: 'Nicht mit Spotify verbunden.' });
     return;
-  }
-
-  // Refresh server-side when within 60 seconds of expiry
-  if (record.expiresAt <= Date.now() + 60_000 && record.refreshToken) {
-    try {
-      const clientId = process.env['SPOTIFY_CLIENT_ID'] || '';
-      const clientSecret = process.env['SPOTIFY_CLIENT_SECRET'] || '';
-      const basicAuth = Buffer.from(`${clientId}:${clientSecret}`, 'utf8').toString('base64');
-      const refreshResp = await fetch('https://accounts.spotify.com/api/token', {
-        method: 'POST',
-        headers: {
-          Authorization: `Basic ${basicAuth}`,
-          'Content-Type': 'application/x-www-form-urlencoded',
-          Accept: 'application/json',
-        },
-        body: new URLSearchParams({
-          grant_type: 'refresh_token',
-          refresh_token: record.refreshToken,
-        }),
-        signal: AbortSignal.timeout(8000),
-      });
-      if (refreshResp.ok) {
-        const refreshed = (await refreshResp.json()) as {
-          access_token?: string;
-          refresh_token?: string;
-          expires_in?: number;
-        };
-        if (refreshed.access_token) {
-          const updated = {
-            ...record,
-            accessToken: refreshed.access_token,
-            refreshToken: refreshed.refresh_token || record.refreshToken,
-            expiresAt: Date.now() + (refreshed.expires_in ?? 3600) * 1000,
-          };
-          saveProviderToken(sid, 'spotify', updated);
-          res.json({ accessToken: updated.accessToken, expiresAt: updated.expiresAt });
-          return;
-        }
-      }
-    } catch {
-      // Fall through to returning existing token if still valid
-    }
   }
 
   res.json({ accessToken: record.accessToken, expiresAt: record.expiresAt });

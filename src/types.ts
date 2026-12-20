@@ -134,12 +134,18 @@ export interface AppearanceSettings {
 
 export type RepeatMode = 'off' | 'all' | 'one';
 
+export type AudioQuality = 'low' | 'normal' | 'high' | 'very_high' | 'lossless';
+
 export interface AudioSettings {
   volume: number; // 0 - 1
   muted: boolean;
   autoPlayNext: boolean;
   country: string;
   boostPlus: boolean;
+  audioQuality?: AudioQuality;
+  eqEnabled?: boolean;
+  eqPreset?: string;
+  eqBands?: number[]; // 10-band dB gains (-12 to +12)
   showYoutubeVideo?: boolean;
   shuffle?: boolean;
   repeatMode?: RepeatMode;

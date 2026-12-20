@@ -123,15 +123,12 @@ export function subscribeAuthState(cb: (user: User | null) => void): () => void 
 }
 
 const desktopMode = isTauriDesktop();
-if (desktopMode) {
-  void setPersistence(auth, browserLocalPersistence).catch(() => {
-    // Ignore persistence fallback errors
-  });
-}
+void setPersistence(auth, browserLocalPersistence).catch(() => {
+  // Ignore persistence fallback errors
+});
 
 let redirectResultPromise: Promise<User | null> | null = null;
 export function consumeGoogleRedirectResult(): Promise<User | null> {
-  if (!desktopMode) return Promise.resolve(null);
   if (!redirectResultPromise) {
     redirectResultPromise = getRedirectResult(auth).then((cred) => cred?.user ?? null);
   }
@@ -139,15 +136,29 @@ export function consumeGoogleRedirectResult(): Promise<User | null> {
 }
 
 export async function signInWithGoogle(): Promise<User | null> {
-  if (desktopMode) {
-    await setPersistence(auth, browserLocalPersistence).catch(() => {
-      // Continue with default persistence if browserLocalPersistence unavailable
-    });
-    await signInWithRedirect(auth, googleProvider);
-    return null;
+  await setPersistence(auth, browserLocalPersistence).catch(() => {
+    // Continue with default persistence if browserLocalPersistence unavailable
+  });
+  try {
+    const cred = await signInWithPopup(auth, googleProvider);
+    return cred.user;
+  } catch (err) {
+    const code =
+      typeof err === 'object' && err !== null && 'code' in err
+        ? String((err as { code?: unknown }).code || '')
+        : '';
+    // On regular web browsers, fall back to redirect if popup was blocked.
+    // On Tauri desktop WebView2, redirect loses cross-origin auth storage and bounces back to Home logged out,
+    // so let the caller display a clear popup-blocked / browser sign-in hint instead.
+    if (
+      !desktopMode &&
+      (code === 'auth/popup-blocked' || code === 'auth/operation-not-supported-in-this-environment')
+    ) {
+      await signInWithRedirect(auth, googleProvider);
+      return null;
+    }
+    throw err;
   }
-  const cred = await signInWithPopup(auth, googleProvider);
-  return cred.user;
 }
 
 export async function signInWithEmail(email: string, password: string): Promise<User> {

@@ -600,7 +600,7 @@ async function handleLocalApiFallback(
     const appVer =
       typeof (globalThis as { __APP_VERSION__?: string }).__APP_VERSION__ === 'string'
         ? (globalThis as { __APP_VERSION__?: string }).__APP_VERSION__!
-        : '1.0.6';
+        : '1.0.7';
     return jsonResponse({
       version: appVer,
       downloadUrl:

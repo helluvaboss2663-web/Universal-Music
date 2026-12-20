@@ -61,6 +61,13 @@ jobs:
           npm install --no-audit --no-fund --legacy-peer-deps
           npm install --no-save --no-audit --no-fund --legacy-peer-deps @tauri-apps/cli@^2
 
+      - name: Build companion Universal-Music-Updater.exe
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path "src-tauri/resources" | Out-Null
+          cargo build --release --manifest-path src-tauri/Cargo.toml --bin Universal-Music-Updater
+          Copy-Item -Path "src-tauri/target/release/Universal-Music-Updater.exe" -Destination "src-tauri/resources/Universal-Music-Updater.exe" -Force
+
       - name: Build Windows Setup.exe
         shell: pwsh
         run: |

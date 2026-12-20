@@ -1,10 +1,12 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
 
 export type OAuthProviderId = 'spotify' | 'soundcloud' | 'youtube' | 'deezer' | 'tidal';
 
 const STATE_TTL_MS = 10 * 60 * 1000;
 const MAX_PENDING_STATES = 1000;
-const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+export const SESSION_TTL_MS = 90 * 24 * 60 * 60 * 1000; // 90 days so Spotify stays connected across restarts
 const MAX_SESSIONS = 5000;
 const PAIR_TTL_MS = 5 * 60 * 1000;
 const MAX_PENDING_PAIRS = 1000;
@@ -65,12 +67,167 @@ const globalStore = globalThis as typeof globalThis & {
   __umOauthSessions?: Map<string, SessionEntry>;
   __umOauthPendingClaims?: Map<string, PendingClaimEntry>;
   __umOauthPendingPairs?: Map<string, PendingPairEntry>;
+  __umOauthSessionsLoaded?: boolean;
+  __umOauthPersistFn?: ((sessionId: string, entry: SessionEntry | null) => void) | null;
+  __umOauthLoadFn?: ((sessionId: string) => Promise<SessionEntry | null>) | null;
 };
 
 const pendingStates = (globalStore.__umOauthPendingStates ??= new Map());
 const sessions = (globalStore.__umOauthSessions ??= new Map());
 const pendingClaims = (globalStore.__umOauthPendingClaims ??= new Map());
 const pendingPairs = (globalStore.__umOauthPendingPairs ??= new Map());
+
+const SESSION_STORE_DIR = path.resolve(process.cwd(), '.um-sessions');
+const SESSION_STORE_FILE = path.join(SESSION_STORE_DIR, 'sessions.enc');
+
+function getSessionCipherKey(): Buffer | null {
+  const seed =
+    process.env['SESSION_ENCRYPTION_KEY'] ||
+    process.env['SPOTIFY_CLIENT_SECRET'] ||
+    process.env['YOUTUBE_CLIENT_SECRET'] ||
+    process.env['SOUNDCLOUD_CLIENT_SECRET'] ||
+    process.env['TIDAL_CLIENT_SECRET'] ||
+    process.env['DEEZER_APP_SECRET'] ||
+    '';
+  if (!seed) return null;
+  return crypto.createHash('sha256').update(`um-session-v1:${seed}`, 'utf8').digest();
+}
+
+export function encryptSessionPayload(data: unknown): string {
+  const key = getSessionCipherKey();
+  const plaintext = JSON.stringify(data);
+  if (!key) {
+    return JSON.stringify({ alg: 'plain', data: plaintext });
+  }
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
+  const encrypted = Buffer.concat([cipher.update(plaintext, 'utf8'), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  return JSON.stringify({
+    alg: 'aes-256-gcm',
+    iv: iv.toString('base64'),
+    tag: tag.toString('base64'),
+    data: encrypted.toString('base64'),
+  });
+}
+
+export function decryptSessionPayload<T>(raw: string): T | null {
+  try {
+    const parsed = JSON.parse(raw) as {
+      alg?: string;
+      iv?: string;
+      tag?: string;
+      data?: string;
+    };
+    if (!parsed || typeof parsed.data !== 'string') return null;
+    if (parsed.alg === 'plain') {
+      return JSON.parse(parsed.data) as T;
+    }
+    if (parsed.alg === 'aes-256-gcm' && parsed.iv && parsed.tag) {
+      const key = getSessionCipherKey();
+      if (!key) return null;
+      const decipher = crypto.createDecipheriv(
+        'aes-256-gcm',
+        key,
+        Buffer.from(parsed.iv, 'base64'),
+      );
+      decipher.setAuthTag(Buffer.from(parsed.tag, 'base64'));
+      const decrypted = Buffer.concat([
+        decipher.update(Buffer.from(parsed.data, 'base64')),
+        decipher.final(),
+      ]);
+      return JSON.parse(decrypted.toString('utf8')) as T;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+let persistTimer: NodeJS.Timeout | null = null;
+
+function ensureSessionsLoadedFromDisk(): void {
+  if (globalStore.__umOauthSessionsLoaded) return;
+  globalStore.__umOauthSessionsLoaded = true;
+  try {
+    if (!fs.existsSync(SESSION_STORE_FILE)) return;
+    const raw = fs.readFileSync(SESSION_STORE_FILE, 'utf8');
+    const restored = decryptSessionPayload<Array<[string, SessionEntry]>>(raw);
+    if (!Array.isArray(restored)) return;
+    const now = Date.now();
+    for (const [sid, entry] of restored) {
+      if (
+        typeof sid === 'string' &&
+        entry &&
+        typeof entry === 'object' &&
+        typeof entry.expiresAt === 'number' &&
+        entry.expiresAt > now
+      ) {
+        sessions.set(sid, entry);
+      }
+    }
+  } catch {
+    // Ignore unreadable stale session file
+  }
+}
+
+function scheduleDiskPersist(): void {
+  if (persistTimer) return;
+  persistTimer = setTimeout(() => {
+    persistTimer = null;
+    try {
+      fs.mkdirSync(SESSION_STORE_DIR, { recursive: true, mode: 0o700 });
+      const now = Date.now();
+      const entries: Array<[string, SessionEntry]> = [];
+      for (const [sid, entry] of sessions.entries()) {
+        if (entry.expiresAt > now) {
+          entries.push([sid, entry]);
+        }
+      }
+      const payload = encryptSessionPayload(entries);
+      const tmpPath = `${SESSION_STORE_FILE}.tmp`;
+      fs.writeFileSync(tmpPath, payload, { encoding: 'utf8', mode: 0o600 });
+      fs.renameSync(tmpPath, SESSION_STORE_FILE);
+    } catch {
+      // Non-fatal in read-only runtimes
+    }
+  }, 150);
+  persistTimer.unref?.();
+}
+
+export function configureExternalSessionStore(hooks: {
+  persist: (sessionId: string, entry: SessionEntry | null) => void;
+  load: (sessionId: string) => Promise<SessionEntry | null>;
+}): void {
+  globalStore.__umOauthPersistFn = hooks.persist;
+  globalStore.__umOauthLoadFn = hooks.load;
+}
+
+export async function hydrateSessionIfMissing(
+  sessionId: string | undefined,
+): Promise<void> {
+  if (!sessionId) return;
+  ensureSessionsLoadedFromDisk();
+  const existing = sessions.get(sessionId);
+  if (existing && existing.expiresAt > Date.now()) return;
+  const loader = globalStore.__umOauthLoadFn;
+  if (!loader) return;
+  try {
+    const loaded = await loader(sessionId);
+    if (loaded && loaded.expiresAt > Date.now()) {
+      sessions.set(sessionId, loaded);
+      scheduleDiskPersist();
+    }
+  } catch {
+    // Ignore external store load errors
+  }
+}
+
+export function hashSessionId(sessionId: string): string {
+  return crypto.createHash('sha256').update(`um-sid:${sessionId}`, 'utf8').digest('hex');
+}
+
+ensureSessionsLoadedFromDisk();
 
 export const STATE_COOKIE_NAME = 'um_oauth_state_nonce';
 export const SESSION_COOKIE_NAME = 'um_oauth_session';
@@ -341,19 +498,29 @@ export function mergeOrKeepSession(
       ...claimed.providers,
     };
     existing.expiresAt = Date.now() + SESSION_TTL_MS;
+    scheduleDiskPersist();
+    globalStore.__umOauthPersistFn?.(existingSessionId, existing);
   }
   return existingSessionId;
 }
 
 function pruneSessions(): void {
   const now = Date.now();
+  let removed = false;
   for (const [key, entry] of sessions.entries()) {
-    if (entry.expiresAt <= now) sessions.delete(key);
+    if (entry.expiresAt <= now) {
+      sessions.delete(key);
+      removed = true;
+    }
   }
   while (sessions.size >= MAX_SESSIONS) {
     const oldestKey = sessions.keys().next().value;
     if (!oldestKey) break;
     sessions.delete(oldestKey);
+    removed = true;
+  }
+  if (removed) {
+    scheduleDiskPersist();
   }
 }
 
@@ -362,13 +529,16 @@ export function getOrCreateSessionId(existingId: string | undefined): string {
   if (existingId && sessions.has(existingId)) {
     const entry = sessions.get(existingId)!;
     entry.expiresAt = Date.now() + SESSION_TTL_MS;
+    scheduleDiskPersist();
     return existingId;
   }
   const newId = crypto.randomBytes(32).toString('hex');
-  sessions.set(newId, {
+  const entry: SessionEntry = {
     providers: {},
     expiresAt: Date.now() + SESSION_TTL_MS,
-  });
+  };
+  sessions.set(newId, entry);
+  scheduleDiskPersist();
   return newId;
 }
 
@@ -385,6 +555,8 @@ export function saveProviderToken(
   entry.providers[provider] = token;
   entry.expiresAt = Date.now() + SESSION_TTL_MS;
   sessions.set(sessionId, entry);
+  scheduleDiskPersist();
+  globalStore.__umOauthPersistFn?.(sessionId, entry);
 }
 
 export function getProviderToken(
@@ -396,6 +568,8 @@ export function getProviderToken(
   if (!entry) return undefined;
   if (entry.expiresAt <= Date.now()) {
     sessions.delete(sessionId);
+    scheduleDiskPersist();
+    globalStore.__umOauthPersistFn?.(sessionId, null);
     return undefined;
   }
   return entry.providers[provider];
@@ -409,6 +583,8 @@ export function deleteProviderToken(
   const entry = sessions.get(sessionId);
   if (!entry) return;
   delete entry.providers[provider];
+  scheduleDiskPersist();
+  globalStore.__umOauthPersistFn?.(sessionId, entry);
 }
 
 export function renderOAuthCallbackHtml(
